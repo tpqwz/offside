@@ -1103,6 +1103,137 @@ end.
     fpc(again.code, "extdecl.pas", true);
   });
 
+  it("stops a const at an outer endif instead of swallowing the next section", () => {
+    const host = `{$ifdef HEADER}
+const
+  Str_NSAutoreleasePool = 'NSAutoreleasePool'
+{$endif}
+{$ifdef CLASSES}
+NSAutoreleasePool = class
+public
+  class function getClass: pointer;
+end;
+{$endif}
+{$ifdef IMPLEMENTATION}
+class function NSAutoreleasePool.getClass: pointer;
+begin
+  Result := nil;
+end;
+{$endif}
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /Str_NSAutoreleasePool = 'NSAutoreleasePool'/, spaced.code);
+    const constLine = spaced.code.split("\n").find((line) => line.includes("Str_NSAutoreleasePool"));
+    assert.ok(constLine && !constLine.includes("class"), spaced.code);
+    assert.match(spaced.code, /class function NSAutoreleasePool \. getClass : pointer:\s*Result := nil/i, spaced.code);
+    assert.match(spaced.code, /\{offside:open\}/);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.equal(again.code.includes("offside:open"), false, again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+    assert.match(again.code, /begin\s*Result := nil;\s*end;/i, again.code);
+  });
+
+  it("keeps a semicolon that was already before an outer endif", () => {
+    const host = `{$ifdef HEADER}
+const
+  A = 1;
+{$endif}
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.equal(spaced.code.includes("offside:open"), false, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+  });
+
+  it("keeps a comment between a bare const and the next section", () => {
+    const host = `const
+  NSOKButton = 1
+  NSCancelButton = 0
+
+  //  Panel specific styleMask
+type
+  T = Integer
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.equal(spaced.code.includes("NSCancelButton = 0 type"), false, spaced.code);
+    assert.equal(spaced.code.includes("NSCancelButton = 0 const"), false, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.equal(again.code.includes("offside:open"), false, again.code);
+    const cancel = again.code.indexOf("NSCancelButton");
+    const note = again.code.indexOf("Panel specific");
+    const typeAt = again.code.indexOf("type");
+    assert.ok(cancel >= 0 && cancel < note && note < typeAt, again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+  });
+
+  it("keeps a comment between external and the next cvar name", () => {
+    const host = `var
+  A: Integer
+  cvar
+  external
+  // Shows the color panel.
+  B: Integer
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    assert.equal(again.code.includes("offside:open"), false, again.code);
+    const a = again.code.indexOf("A");
+    const cvar = again.code.indexOf("cvar");
+    const ext = again.code.indexOf("external");
+    const note = again.code.indexOf("color panel");
+    const b = again.code.indexOf("B");
+    assert.ok(a >= 0 && a < cvar && cvar < ext && ext < note && note < b, again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+  });
+
+  it("keeps a distinct type introducer with its declaration", () => {
+    const host = `type
+  T = type Integer;
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.equal(spaced.code.includes("T = type Integer"), true, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+  });
+
+  it("leaves a semicolon-terminated then-statement unwrapped", () => {
+    const host = `{$mode objfpc}
+program P;
+procedure Touch;
+var
+  Handle: Pointer;
+begin
+  Handle := nil;
+  if Handle <> nil then Halt(1);
+end;
+begin
+  Touch;
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    assert.doesNotMatch(again.code, /then\s+begin/i, again.code);
+    assert.match(again.code, /then\s+Halt\s*\(\s*1\s*\)\s*;/);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    fpc(again.code, "onethen.pas", true);
+  });
+
+  it("keeps sibling consts apart when they have no semicolon", () => {
+    const host = `const
+  A = 1
+  B = 2
+`;
+    const spaced = toSpaced(host, "pascal");
+    const lines = spaced.code.split("\n").filter((line) => line.includes(" = "));
+    assert.equal(lines.length, 2, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.equal(again.code.includes("offside:open"), false, again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+  });
+
   it("keeps an else-body endif inside the else, and an outer endif outside it", () => {
     const warn = `{$mode objfpc}
 program P;
@@ -1271,6 +1402,106 @@ end.
     fpc(unit, "u.pas", false);
   });
 
+  it("keeps an exception handler body inside its try", () => {
+    const host = `{$mode objfpc}
+program P;
+uses SysUtils;
+procedure Run;
+begin
+  try
+    try
+      if False then Halt(1);
+    except
+      on E: Exception do begin
+        {$IFDEF VerboseCheckLFM}
+        writeln(E.Message);
+        {$ENDIF}
+      end;
+    end;
+  finally
+  end;
+  writeln('ok');
+end;
+begin
+  Run;
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /on E : Exception do:/, spaced.code);
+    assert.match(spaced.code, /finally:/, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /on E : Exception do begin/, again.code);
+    assert.match(again.code, /finally/, again.code);
+    assert.doesNotMatch(again.code, /finally\s+Params/, again.code);
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    fpc(again.code, "onhand.pas", true);
+  });
+
+  it("keeps an except else beside the handler", () => {
+    const host = `{$mode objfpc}
+program P;
+uses SysUtils;
+begin
+  try
+    raise Exception.Create('x');
+  except
+    on E: EConvertError do Halt(1)
+    else writeln('ok');
+  end;
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /on E : EConvertError do:\s*Halt \( 1 \)/, spaced.code);
+    assert.match(spaced.code, /else:\s*writeln \( 'ok' \)/, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    fpc(again.code, "onelse.pas", true);
+  });
+
+  it("keeps an include on the assignment it finishes", () => {
+    const host = `{$mode objfpc}
+program P;
+function Ver: string;
+begin
+  if True then Result := {$I %FPCVERSION%} else Result := '';
+end;
+begin
+  if Ver = '' then Halt(1);
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /Result\s*:=\s*\{\$I %FPCVERSION%\}/i, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /Result\s*:=\s*\{\$I %FPCVERSION%\}/i, again.code);
+    assert.doesNotMatch(again.code, /Result\s*:=\s*;/, again.code);
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    fpc(again.code, "incver.pas", true);
+  });
+
+  it("leaves an io-check switch before else outside the statement", () => {
+    const host = `{$mode objfpc}
+program P;
+var
+  N: Integer;
+begin
+  if False then
+    N := 1
+  {$I+}
+  else
+    N := 2;
+  if N <> 2 then Halt(1);
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    assert.doesNotMatch(again.code, /N\s*:=\s*1\s*\{\$I\+\}/i, again.code);
+    assert.match(again.code, /\{\$I\+\}/, again.code);
+    fpc(again.code, "iocheck.pas", true);
+  });
+
   it("keeps a version check inside the expression it guards", () => {
     const host = `{$mode objfpc}
 program P;
@@ -1383,6 +1614,89 @@ end.
     fpc(`{$define WITH_REGEX_ASSERT}\n${again.code}`, "on.pas", true);
   });
 
+  it("keeps a multi-statement case else beside the endif that wraps it", () => {
+    const host = `{$mode objfpc}
+program P;
+function Cell(Kind: integer): integer;
+begin
+  Cell := 0;
+  case Kind of
+    1:
+      Cell := 1;
+    {$IFDEF WITH_REGEX_ASSERT}
+    else
+      Cell := 9;
+      Cell := 8;
+    {$ENDIF}
+  end;
+end;
+begin
+{$IFDEF WITH_REGEX_ASSERT}
+  if Cell(2) <> 8 then Halt(1);
+{$ELSE}
+  if Cell(2) <> 0 then Halt(1);
+{$ENDIF}
+  if Cell(1) <> 1 then Halt(1);
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    const elseLines = spaced.code.split("\n");
+    const elseIdx = elseLines.findIndex((line) => /^\s*else:/.test(line));
+    const endifIdx = elseLines.findIndex((line, index) => index > elseIdx && /\{\$ENDIF\}/i.test(line));
+    assert.ok(elseIdx >= 0 && endifIdx > elseIdx, spaced.code);
+    assert.equal(elseLines[elseIdx]?.search(/\S/), elseLines[endifIdx]?.search(/\S/), spaced.code);
+    assert.match(again.code, /Cell := 8;\s*end\s*\{\$ENDIF\}/i, again.code);
+    assert.doesNotMatch(again.code, /Cell := 8;\s*\{\$ENDIF\}/i, again.code);
+    fpc(again.code, "off.pas", true);
+    fpc(`{$define WITH_REGEX_ASSERT}\n${again.code}`, "on.pas", true);
+  });
+
+  it("puts the semicolon after an endif that wraps else-if", () => {
+    const host = `{$mode objfpc}
+program P;
+function Marked(P: Pointer): Boolean;
+begin
+  Marked := True;
+end;
+procedure Check(AHeight: integer; Expect: integer);
+var
+  Seen: integer;
+begin
+  Seen := 0;
+  if AHeight > 1 then
+    Seen := 1
+  {$IFDEF GTK3DEBUGHEIGHTZERO}
+  else if (AHeight <= 1) and Marked(nil) then
+    Seen := 2
+  {$ENDIF}
+  ;
+  if Seen = 0 then
+    Seen := 3;
+  if Seen <> Expect then Halt(1);
+end;
+begin
+{$IFDEF GTK3DEBUGHEIGHTZERO}
+  Check(4, 1);
+  Check(0, 2);
+{$ELSE}
+  Check(4, 1);
+  Check(0, 3);
+{$ENDIF}
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    assert.match(again.code, /end\s*\{\$ENDIF\};/i, again.code);
+    assert.doesNotMatch(again.code, /end;\s*\{\$ENDIF\}/i, again.code);
+    fpc(again.code, "off.pas", true);
+    fpc(`{$define GTK3DEBUGHEIGHTZERO}\n${again.code}`, "on.pas", true);
+  });
+
   it("keeps a long array constructor off a single line", () => {
     const values = Array.from({ length: 39 }, (_, i) => `${i + 1}, // n${i}`);
     const host = `{$mode objfpc}
@@ -1403,6 +1717,172 @@ end.
     const back = toSpaced(again.code, "pascal");
     assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
     assert.ok(!again.code.split("\n").some((line) => line.length > 200), again.code.slice(0, 400));
+    fpc(again.code, "arr.pas", true);
+  });
+
+  it("glues an if else that follows an exception handler", () => {
+    const host = `{$mode objfpc}
+program P;
+uses SysUtils;
+function Name(SearchInCleanSrc: boolean): string;
+begin
+  if SearchInCleanSrc then
+  try
+    Name := 'a';
+  except
+    on E: Exception do Name := 'b';
+  end
+  else
+    Name := 'c';
+end;
+begin
+  if Name(true) <> 'a' then Halt(1);
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    assert.doesNotMatch(again.code, /end;\s*else\b/i, again.code);
+    assert.match(again.code, /end\s+else\b/i, again.code);
+    fpc(again.code, "ifelse.pas", true);
+  });
+
+  it("keeps a begin around an asm branch and a statement branch", () => {
+    const host = `{$mode objfpc}
+program P;
+function MulDiv(a, b, c: integer): integer;
+begin
+  {$ifdef CPUI386}
+  asm
+    nop
+  end;
+  {$else}
+  MulDiv := a + b + c;
+  {$endif}
+end;
+begin
+  if MulDiv(1, 2, 3) <> 6 then Halt(1);
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /begin\s*\n\s*\{\$ifdef CPUI386\}/i, again.code);
+    assert.match(again.code, /MulDiv := a \+ b \+ c;/, again.code);
+    fpc(again.code, "muldiv.pas", true);
+  });
+
+  it("keeps a label name ahead of begin", () => {
+    const host = `{$mode objfpc}
+program P;
+procedure Use;
+label
+  Fail;
+begin
+  if False then goto Fail;
+  writeln('ok');
+  exit;
+Fail:
+  Halt(1);
+end;
+begin
+  Use;
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /label\s+Fail;/, again.code);
+    assert.doesNotMatch(again.code, /label\s+begin/i, again.code);
+    fpc(again.code, "label.pas", true);
+  });
+
+  it("keeps a comma-separated label list ahead of begin", () => {
+    const host = `{$mode objfpc}
+program P;
+procedure Use;
+label
+  Fail, SimpleExit;
+begin
+  if False then goto Fail;
+  if False then goto SimpleExit;
+  writeln('ok');
+  exit;
+Fail:
+  Halt(1);
+SimpleExit:
+  Halt(2);
+end;
+begin
+  Use;
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /label\s+Fail\s*,\s*SimpleExit;/, again.code);
+    assert.doesNotMatch(again.code, /label\s+begin/i, again.code);
+    fpc(again.code, "labels.pas", true);
+  });
+
+  it("keeps a statement label off the following if", () => {
+    const host = `{$mode objfpc}
+program P;
+procedure Use;
+label
+  SuiteLabel, No_Error;
+var
+  IP, codeSize, callTop: integer;
+begin
+  IP := 1; codeSize := 1; callTop := 0;
+  repeat
+SuiteLabel:
+    if (IP >= codeSize) then
+      if callTop > 0 then
+      begin
+        Halt(1);
+      end
+      else
+        goto No_Error;
+  until false;
+No_Error:
+  writeln('ok');
+end;
+begin
+  Use;
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /SuiteLabel:\n[ \t]+if\b/, spaced.code);
+    assert.doesNotMatch(spaced.code, /SuiteLabel[^\n]*if\b/, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.doesNotMatch(again.code, /end;\s*else\b/i, again.code);
+    assert.match(again.code, /else\b/, again.code);
+    fpc(again.code, "suite.pas", true);
+  });
+
+  it("does not open begin inside a parenthesized const", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    function Name: string:
+        const
+            Targets : array [ 0 .. 2 ] of string [ 18 ] = (
+                'none', { 0 }
+                'GO32V2', { 1 }
+                'Linux-i386' { 2 }
+            )
+        Name := Targets [ 0 ]
+
+    if Name <> 'none' then:
+        Halt ( 1 )
+    writeln ( 'ok' )
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.doesNotMatch(again.code, /=\s*\(\s*\nbegin\b/);
+    assert.match(again.code, /=\s*\(\s*\n\s*'none'/);
+    assert.match(again.code, /\)\s*;\s*\n\s*begin\s*\n\s*Name\s*:=/);
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced), spaced + "\n---\n" + again.code);
     fpc(again.code, "arr.pas", true);
   });
 
@@ -1442,6 +1922,112 @@ end.
     assert.match(again.code, /class abstract\s+public/i, again.code);
     assert.doesNotMatch(again.code, /abstract\s*:/i, again.code);
     fpc(again.code, "abs.pas", true);
+  });
+
+  it("keeps an enum comment between the items it marks", () => {
+    const host = `{$mode objfpc}
+program P;
+type
+  TKind = (
+    A, // one
+    B); // two
+begin
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+    const a = again.code.search(/\bA\b/);
+    const one = again.code.search(/\/\/ one/);
+    const b = again.code.search(/\bB\b/);
+    const two = again.code.search(/\/\/ two/);
+    assert.ok(a >= 0 && one > a && b > one && two > b, again.code);
+    fpc(again.code, "enum.pas", true);
+  });
+
+  it("keeps a trailing comment after static", () => {
+    const host = `{$mode objfpc}
+program P;
+type
+  TRec = record
+  public
+    class function Create(N: Integer): TRec; static; // note
+  end;
+begin
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+    const stat = again.code.search(/\bstatic\b/);
+    const note = again.code.search(/\/\/ note/);
+    const next = again.code.search(/\bend\b/);
+    assert.ok(stat >= 0 && note > stat && next > note, again.code);
+  });
+
+  it("keeps a comment inside uses beside the units it marks", () => {
+    const host = `{$mode objfpc}
+program P;
+// lead
+uses
+  // RTL
+  SysUtils,
+  // LCL
+  Classes;
+begin
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+    assert.match(spaced.code, /\/\/ lead\n\s*uses\n\s*\/\/ RTL\n\s*SysUtils ,\n\s*\/\/ LCL\n\s*Classes/, spaced.code);
+    assert.doesNotMatch(again.code, /\buses\s*;/);
+    const usesAt = again.code.search(/\buses\b/);
+    const rtlAt = again.code.search(/\/\/ RTL/);
+    const sysAt = again.code.search(/\bSysUtils\b/);
+    const lclAt = again.code.search(/\/\/ LCL/);
+    const clsAt = again.code.search(/\bClasses\b/);
+    const beginAt = again.code.search(/\bbegin\b/);
+    assert.ok(usesAt >= 0 && rtlAt > usesAt && sysAt > rtlAt && lclAt > sysAt && clsAt > lclAt && beginAt > clsAt, again.code);
+    fpc(again.code, "usesnote.pas", true);
+  });
+
+  it("keeps uses comments in a unit interface", () => {
+    const host = `{$mode objfpc}
+unit U;
+interface
+uses
+  // RTL + FCL
+  SysUtils, Classes,
+  // LCL
+  Types;
+implementation
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    const again = layoutSource(spaced.code, "pascal");
+    const back = toSpaced(again.code, "pascal");
+    assert.deepEqual(codeWords(back.code), codeWords(spaced.code), spaced.code + "\n---\n" + again.code);
+    assert.deepEqual(codeWords(again.code), codeWords(host), again.code);
+    assert.match(spaced.code, /uses\n\s*\/\/ RTL \+ FCL\n\s*SysUtils , Classes ,\n\s*\/\/ LCL\n\s*Types/, spaced.code);
+    assert.doesNotMatch(again.code, /\buses\s*;/);
+    const usesAt = again.code.search(/\buses\b/);
+    const noteAt = again.code.search(/\/\/ RTL \+ FCL/);
+    const sysAt = again.code.search(/\bSysUtils\b/);
+    const lclAt = again.code.search(/\/\/ LCL/);
+    const typesAt = again.code.indexOf("Types");
+    assert.ok(usesAt >= 0 && noteAt > usesAt && sysAt > noteAt && lclAt > sysAt && typesAt > lclAt, again.code);
+    assert.match(again.code, /Types\s*;/);
+    fpc(again.code, "u.pas", false);
   });
 
   it("keeps a uses semicolon after an endif that only adds a unit", () => {
@@ -1493,6 +2079,53 @@ end.
     assert.doesNotMatch(again.code, /end\s*\{\$ENDIF\}/i, again.code);
     fpc(again.code, "off.pas", true);
     fpc(`{$define LCLCarbon}\n${again.code}`, "on.pas", true);
+  });
+
+  it("puts an outer endif after an if whose nested if took the body endif", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    procedure Insert:
+        var
+            N: Integer
+        N := 0
+        if False then:
+            N := 1
+        else:
+            {$IFDEF USE_PageIndex}
+            N := 2
+            {$ELSE}
+            if True then:
+                {$IFDEF Verbose}
+                if True then:
+                    N := 3
+                {$ENDIF}
+                N := N + 4
+            {$ENDIF}
+        N := N + 5
+        {$IFDEF USE_PageIndex}
+        if N <> 7 then:
+            Halt(1)
+        {$ELSE}
+        {$IFDEF Verbose}
+        if N <> 12 then:
+            Halt(1)
+        {$ELSE}
+        if N <> 9 then:
+            Halt(1)
+        {$ENDIF}
+        {$ENDIF}
+        WriteLn('ok')
+
+    Insert
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /N := N \+ 4;\s*end\s*\{\$ENDIF\}/i, again.code);
+    assert.doesNotMatch(again.code, /N := N \+ 4;\s*\{\$ENDIF\}/i, again.code);
+    fpc(again.code, "off.pas", true);
+    fpc(`{$define USE_PageIndex}\n${again.code}`, "page.pas", true);
+    fpc(`{$define Verbose}\n${again.code}`, "verb.pas", true);
   });
 
   it("keeps an except-end before the outer finally", () => {
@@ -1600,6 +2233,776 @@ end.
     assert.match(again.code, /Pick := 1;\s*end;\s*end\s+else\b/i, again.code);
     assert.match(again.code, /else begin[\s\S]*Pick := 4/i, again.code);
     fpc(again.code, "caseelse.pas", true);
+  });
+
+  it("keeps a set symmetric difference as one operator", () => {
+    const host = `{$mode objfpc}
+program P;
+var
+  A, B: set of 0..3;
+begin
+  A := [1];
+  B := [1, 2];
+  if (A >< B) <> [2] then Halt(1);
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /A >< B/, spaced.code);
+    assert.doesNotMatch(spaced.code, /> </, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /A >< B/, again.code);
+    assert.doesNotMatch(again.code, /> </, again.code);
+    assert.ok(codeWords(again.code).includes("><"), again.code);
+    fpc(again.code, "symdiff.pas", true);
+  });
+
+  it("keeps spaces inside a string literal", () => {
+    const host = `{$mode objfpc}
+program P;
+const
+  Space = '  ';
+begin
+  if Space[1] <> ' ' then Halt(1);
+  if Length(Space) <> 2 then Halt(1);
+  writeln('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /Space = '  '/, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /Space = '  '/, again.code);
+    fpc(again.code, "spaces.pas", true);
+  });
+
+  it("keeps else on the ifdef side of an endif before the next if", () => {
+    const host = `{$mode objfpc}
+program P;
+begin
+{$IFDEF NEVER}
+  if False then
+    Halt(1)
+  else
+{$ENDIF}
+  if True then
+    WriteLn('ok')
+  else
+    Halt(1);
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /else:\s*\{\$ENDIF\}\s*if True then:/i, spaced.code);
+    assert.doesNotMatch(spaced.code, /\{\$ENDIF\}\s*else if/i, spaced.code);
+    const again = layoutSource(spaced.code, "pascal");
+    assert.match(again.code, /end else\s*\{\$ENDIF\}\s*if True then begin/i, again.code);
+    fpc(again.code, "elseendif.pas", true);
+    fpc(`{$define NEVER}\n${again.code}`, "elseendifon.pas", true);
+  });
+
+  it("keeps an ifdef type cast as one expression", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    type
+        tbtu32 = LongWord
+        tbts32 = LongInt
+
+    procedure Use(Src: LongWord):
+        var
+            Dest: LongWord
+        Dest := {$IFDEF DELPHI6UP} tbtu32
+        {$ELSE}
+        tbts32 {$ENDIF} ( Src )
+        if Dest <> 7 then:
+            Halt(1)
+
+    Use(7)
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /tbtu32\s*\{\$ELSE\}\s*tbts32 \{\$ENDIF\} \( Src \);/i, again.code);
+    assert.doesNotMatch(again.code, /tbtu32;/, again.code);
+    fpc(again.code, "cast.pas", true);
+    fpc(`{$define DELPHI6UP}\n${again.code}`, "caston.pas", true);
+  });
+
+  it("keeps a semicolon on a finished ifdef value", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    var
+        N: Integer
+    N := {$IFDEF NEVER} 1
+    {$ELSE}
+    2 {$ENDIF}
+    {$IFDEF NEVER}
+    if N <> 1 then:
+        Halt(1)
+    {$ELSE}
+    if N <> 2 then:
+        Halt(1)
+    {$ENDIF}
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /\{\$IFDEF NEVER\} 1;/i, again.code);
+    fpc(again.code, "arm.pas", true);
+    fpc(`{$define NEVER}\n${again.code}`, "armon.pas", true);
+  });
+
+  it("emits asm directly for an assembler routine", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    procedure Touch; assembler; nostackframe:
+        asm:
+            ret
+
+    procedure Plain:
+        if 1 <> 1 then:
+            Halt(1)
+
+    Touch
+    Plain
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /assembler;\s*nostackframe;\s*asm\b/i, again.code);
+    assert.doesNotMatch(again.code, /nostackframe;\s*begin/i, again.code);
+    assert.match(again.code, /procedure Plain;\s*begin/i, again.code);
+    fpc(again.code, "asmproc.pas", true);
+  });
+
+  it("closes a wrapped case before the endif when an arm has an inline endif", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    function Pick(res: integer): integer:
+        if res <> 0 then:
+            {$IFNDEF WRAP}
+            case res of:
+                {$IFDEF INNER}
+                1 , {$ENDIF} 2:
+                    Pick := 1
+            {$ENDIF}
+            Pick := 2
+        else:
+            Pick := 3
+
+    if Pick(1) <> 2 then:
+        Halt(1)
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /Pick := 1;\s*end;\s*end\s*\{\$ENDIF\}/i, again.code);
+    assert.doesNotMatch(again.code, /\{\$ENDIF\}\s*\n\s*end\b/i, again.code);
+    fpc(again.code, "wrapcase.pas", true);
+    fpc(`{$define WRAP}\n${again.code}`, "wrapcaseon.pas", true);
+  });
+
+  it("keeps then begin ahead of an indented endif", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    function Pick(classLike: boolean): integer:
+        Pick := 0
+        {$IFNDEF NO_CLASS}
+        if classLike then:
+            {$ENDIF}
+            if false then:
+                Pick := 9
+            {$IFNDEF NO_CLASS}
+        else:
+            Pick := 2
+        {$ENDIF}
+        if classLike then:
+            Pick := 1
+
+    if Pick(true) <> 1 then:
+        Halt(1)
+    {$IFNDEF NO_CLASS}
+    if Pick(false) <> 2 then:
+        Halt(1)
+    {$ELSE}
+    if Pick(false) <> 0 then:
+        Halt(1)
+    {$ENDIF}
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /then begin\s*\{\$ENDIF\}/i, again.code);
+    assert.match(again.code, /\{\$IFNDEF NO_CLASS\}\s*end else begin/i, again.code);
+    assert.doesNotMatch(again.code, /end;\s*\{\$IFNDEF NO_CLASS\}\s*else\b/i, again.code);
+    fpc(again.code, "thenendif.pas", true);
+    fpc(`{$define NO_CLASS}\n${again.code}`, "thenendifon.pas", true);
+  });
+
+  it("lets two if headers share the begin after an indented else", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    var
+        N: integer
+    N := 0
+    {$IFDEF WINDOWS}
+    if true then:
+        {$ELSE}
+        if true then:
+            {$ENDIF}
+            begin:
+                N := 1
+    if N <> 1 then:
+        Halt(1)
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.doesNotMatch(again.code, /then begin\s*\{\$ELSE\}/i, again.code);
+    assert.match(again.code, /\{\$ENDIF\}\s*begin/i, again.code);
+    fpc(again.code, "sharebegin.pas", true);
+    fpc(`{$define WINDOWS}\n${again.code}`, "sharebeginon.pas", true);
+  });
+
+  it("keeps begin around an else whose only statement is ifdef'd", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    procedure Go:
+        var
+            Flag: boolean
+        Flag := false
+        try:
+            if false then:
+                Flag := true
+            else:
+                {$IFDEF VERBOSE}
+                Flag := false
+                {$ENDIF}
+        finally:
+            Flag := true
+        if not Flag then:
+            Halt(1)
+        WriteLn('ok')
+
+    Go
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /end else begin\s*\{\$IFDEF VERBOSE\}/i, again.code);
+    assert.match(again.code, /\{\$ENDIF\}\s*end;\s*finally/i, again.code);
+    assert.doesNotMatch(again.code, /end else\s*\{\$IFDEF VERBOSE\}/i, again.code);
+    fpc(again.code, "elseifdef.pas", true);
+    fpc(`{$define VERBOSE}\n${again.code}`, "elseifdefon.pas", true);
+  });
+
+  it("keeps a directive between a then-statement and its else", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    function SignText(i: integer): string:
+        Result := ''
+        {$IFnDEF USED_BY_LAZLOGGER_DUMMY}
+        if i < 0 then:
+            {$PUSH}
+            {$R-}
+            {$Q-}
+            Result := 'neg'
+        {$POP}
+        else:
+            Result := 'non'
+        {$ENDIF}
+        SignText := Result
+
+    {$IFnDEF USED_BY_LAZLOGGER_DUMMY}
+    if SignText(-1) <> 'neg' then:
+        Halt(1)
+    if SignText(1) <> 'non' then:
+        Halt(1)
+    {$ELSE}
+    if SignText(-1) <> '' then:
+        Halt(1)
+    {$ENDIF}
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /Result := 'neg'\s*\{\$POP\}\s*else/i, again.code);
+    assert.doesNotMatch(again.code, /Result := 'neg';\s*\{\$POP\}/i, again.code);
+    fpc(again.code, "popelse.pas", true);
+    fpc(`{$define USED_BY_LAZLOGGER_DUMMY}\n${again.code}`, "popelseon.pas", true);
+  });
+
+  it("drops the semicolon when else follows a directive inside the then", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    function Pick(Ok: boolean): string:
+        Result := ''
+        if true then:
+            {$PUSH}
+            {$Q-}
+            {$R-}
+            if not Ok then:
+                {$POP}
+                Result := 'err'
+            else:
+                Result := 'wide'
+        else:
+            Result := 'narrow'
+        Pick := Result
+
+    if Pick(true) <> 'wide' then:
+        Halt(1)
+    if Pick(false) <> 'err' then:
+        Halt(1)
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /Result := 'err'\s*else/i, again.code);
+    assert.doesNotMatch(again.code, /Result := 'err';\s*else/i, again.code);
+    fpc(again.code, "popthenelse.pas", true);
+  });
+
+  it("drops the semicolon before an else-if when the arm ends on a directive", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    procedure Go:
+        var
+            AVal: int64
+            Which: string
+        Which := 'ip'
+        if Which = 'bp' then:
+            if false then:
+                exit
+            {$PUSH}
+            {$R-}
+            {$Q-}
+            AVal := 1
+            {$POP}
+        else if Which = 'sp' then:
+            {$PUSH}
+            {$R-}
+            {$Q-}
+            AVal := 2
+            {$POP}
+        else if Which = 'ip' then:
+            {$PUSH}
+            {$R-}
+            {$Q-}
+            AVal := 3
+            {$POP}
+        else:
+            AVal := 4
+        if AVal <> 3 then:
+            Halt(1)
+        WriteLn('ok')
+
+    Go
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /AVal := 2\s*\{\$POP\}\s*else/i, again.code);
+    assert.doesNotMatch(again.code, /AVal := 2;\s*\{\$POP\}/i, again.code);
+    fpc(again.code, "popelseif.pas", true);
+  });
+
+  it("does not treat a dotted Operator field as a routine", () => {
+    const spaced = `{$mode delphi}
+
+program P:
+
+    type
+        TBox = class:
+            FOp: integer
+            property Operator: integer read FOp write FOp
+
+    function Pick(B: TBox): integer:
+        if B . Operator = 1 then:
+            Result := 2
+        else:
+            Result := 3
+        Pick := Result
+
+    var
+        B: TBox
+    B := TBox . Create
+    B . Operator := 1
+    if Pick(B) <> 2 then:
+        Halt(1)
+    B . Free
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.doesNotMatch(again.code, /then;/i, again.code);
+    assert.match(again.code, /if B \. Operator = 1 then begin/i, again.code);
+    fpc(again.code, "opfield.pas", true);
+  });
+
+  it("keeps begin after a var that follows an ifdef closed on a forward declaration", () => {
+    const spaced = `{$mode delphi}
+
+program P:
+
+    function Outer: integer:
+        {$IFDEF EXTRA}
+        function Hidden: integer; forward; {$ENDIF}
+        function Inner: integer:
+            Result := 1
+
+        var
+            N: integer
+        N := 2
+        Result := N + Inner
+
+    if Outer <> 3 then:
+        Halt(1)
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /N: integer;\s*begin/i, again.code);
+    fpc(again.code, "latevar.pas", true);
+  });
+
+  it("keeps begin after a record whose endian fields are ifdef'd", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    function Convert(p: pointer): double:
+        type
+            TRec = packed record {$IFDEF FPC_BIG_ENDIAN}:
+                A: word; B: qword; {$ELSE} B: qword; A: word
+                {$ENDIF}
+        var
+            e: TRec
+        Move(p^, e, 10)
+        Result := 0
+
+    var
+        Buf: array[0..15] of byte
+    if Convert(@Buf) <> 0 then:
+        Halt(1)
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /e: TRec;\s*begin/i, again.code);
+    fpc(again.code, "endianrec.pas", true);
+  });
+
+  it("closes a unit initialization with end.", () => {
+    const spaced = `{$mode objfpc}
+{$H+}
+
+unit uinit;
+
+interface
+
+var
+    N: integer
+
+implementation
+
+procedure SetN:
+    N := 1
+
+begin:
+    SetN
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /procedure SetN;\s*begin\s*N := 1;\s*end;\s*begin\s*SetN;\s*end\./i, again.code);
+    fpc(again.code, "uinit.pas", false);
+  });
+
+  it("keeps end; on a column-0 begin that is a procedure body", () => {
+    const spaced = `{$mode objfpc}
+{$H+}
+
+unit ubody;
+
+interface
+
+var
+    N: integer
+
+implementation
+
+procedure First
+begin:
+    N := 1
+
+procedure Second:
+    N := N + 1
+
+end.
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /procedure First;\s*begin\s*N := 1;\s*end;/i, again.code);
+    assert.match(again.code, /procedure Second;\s*begin\s*N := N \+ 1;\s*end;\s*end\./i, again.code);
+    fpc(again.code, "ubody.pas", false);
+  });
+
+  it("keeps end; on a begin nested in a program", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    begin:
+        WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /begin\s*WriteLn\('ok'\);\s*end;\s*end\./i, again.code);
+    fpc(again.code, "nestedbegin.pas", true);
+  });
+
+  it("wraps a for-in whose variable is a dotted helper", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    type
+        TEnum = ( a , b )
+        THelper = record:
+            FStep: TEnum
+
+    var
+        helper: THelper
+        Steps: set of TEnum
+        N: integer
+
+    Steps := [ a , b ]
+    N := 0
+    for helper . FStep in Steps do:
+        N := N + 1
+        N := N + 0
+    if N <> 2 then:
+        Halt(1)
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /for helper \. FStep in Steps do begin/i, again.code);
+    fpc(again.code, "forhelper.pas", true);
+  });
+
+  it("keeps a semicolon off an endif that wraps the whole routine", () => {
+    const spaced = `{$mode objfpc}
+{$H+}
+
+unit outendif;
+
+interface
+
+var
+    N: integer
+
+procedure After
+
+implementation
+
+{$ifdef EXTRA}
+procedure Wrapped
+
+begin:
+    if true then:
+        N := 1
+
+    {$endif}
+
+    procedure After
+
+    begin:
+        N := 2
+
+    initialization
+        N := 2
+        if N <> 2 then:
+            Halt(1)
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /end;\s*\{\$endif\}/i, again.code);
+    assert.doesNotMatch(again.code, /\{\$endif\};/i);
+    fpc(again.code, "outendif.pas", false);
+  });
+
+  it("does not glue else to the if in the other {$ELSE} branch", () => {
+    const host = `{$mode objfpc}
+program P;
+var
+  A: integer;
+begin
+  A := 0;
+  if True then begin
+    {$IFDEF GIF}
+    if False then begin
+      A := 1;
+    end else
+    {$ELSE}
+    if False then begin
+      A := 2;
+    end else
+    begin
+    {$ENDIF}
+      A := A + 3;
+    end;
+  end;
+  {$IFDEF GIF}
+  if A <> 3 then Halt(1);
+  {$ELSE}
+  if A <> 3 then Halt(1);
+  {$ENDIF}
+  WriteLn('ok');
+end.
+`;
+    const spaced = toSpaced(host, "pascal");
+    assert.match(spaced.code, /else:\s*\{\$ELSE\}/i, spaced.code);
+    assert.doesNotMatch(spaced.code, /else if False then:/i);
+    const again = layoutSource(spaced.code, "pascal");
+    fpc(again.code, "off.pas", true);
+    fpc(`{$define GIF}\n${again.code}`, "on.pas", true);
+  });
+
+  it("keeps else across endif inside the outer then", () => {
+    const hostOf = (theme: string, expect: number, windows: boolean): string => `{$mode objfpc}
+${windows ? "{$define Windows}" : ""}
+program P;
+var
+  N: integer;
+  Empty: boolean;
+begin
+  N := 0;
+  Empty := False;
+  if not Empty then
+    {$ifdef Windows}
+    if ${theme} then
+      N := 1
+    else
+    {$endif}
+    if True then
+      N := 2
+    else
+      N := 3;
+  if N <> ${expect} then Halt(1);
+  WriteLn('ok');
+end.
+`;
+    const spaced = toSpaced(hostOf("False", 2, false), "pascal");
+    assert.match(spaced.code, /else:\s*\{\$endif\}/i, spaced.code);
+    assert.doesNotMatch(spaced.code, /else if True then:/i);
+    const run = (theme: string, expect: number, windows: boolean, file: string): void => {
+      const again = layoutSource(toSpaced(hostOf(theme, expect, windows), "pascal").code, "pascal");
+      assert.match(again.code, /end else\s*\{\$endif\}/i, again.code);
+      assert.match(again.code, /if not Empty then begin[\s\S]*if True then begin/i, again.code);
+      fpc(again.code, file, true);
+    };
+    run("False", 2, false, "off.pas");
+    run("False", 2, true, "onfalse.pas");
+    run("True", 1, true, "ontrue.pas");
+    const two = `{$mode objfpc}
+program P;
+var
+  N: integer;
+begin
+  N := 0;
+  if True then
+    {$ifdef ThemeSupport}
+    {$ifdef Windows}
+    if False then
+      N := 1
+    else
+    {$endif}
+    {$endif}
+    if True then
+      N := 2
+    else
+      N := 3;
+  if N <> 2 then Halt(1);
+  WriteLn('ok');
+end.
+`;
+    const twoSpaced = toSpaced(two, "pascal");
+    assert.match(twoSpaced.code, /else:\s*\{\$endif\}\s*\{\$endif\}/i, twoSpaced.code);
+    const twoHost = layoutSource(twoSpaced.code, "pascal");
+    assert.match(twoHost.code, /end else\s*\{\$endif\}\s*\{\$endif\}/i, twoHost.code);
+    fpc(twoHost.code, "two.pas", true);
+    fpc(`{$define ThemeSupport}{$define Windows}\n${twoHost.code}`, "twoon.pas", true);
+  });
+
+  it("keeps begin around a with whose body is an include", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    type
+        TRules = record:
+            N: integer
+
+    var
+        Rules: TRules
+
+    procedure Init:
+        with Rules do:
+            {$I rules.inc}
+        if Rules . N <> 1 then:
+            Halt(1)
+        WriteLn('ok')
+
+    Init
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /with Rules do begin\s*\{\$I rules\.inc\}\s*end;/i, again.code);
+    const dir = mkdtempSync(join(tmpdir(), "offside-inc-"));
+    writeFileSync(join(dir, "rules.inc"), "N := 1;\n");
+    const file = join(dir, "withinc.pas");
+    writeFileSync(file, again.code);
+    const binary = join(dir, "prog");
+    const compiled = spawnSync(FPC, [`-Fu${FU}`, file, `-o${binary}`], { encoding: "utf8", cwd: dir });
+    if (compiled.status !== 0) {
+      assert.fail(`fpc status ${compiled.status}\n${compiled.stdout}\n${compiled.stderr}\n${again.code}`);
+    }
+    const exec = spawnSync(binary, [], { encoding: "utf8" });
+    if (exec.status !== 0 || !exec.stdout.includes("ok")) {
+      assert.fail(`run ${exec.status}\n${exec.stdout}\n${exec.stderr}`);
+    }
+  });
+
+  it("keeps the statement after an ifdef else outside that else's end", () => {
+    const spaced = `{$mode objfpc}
+
+program P:
+
+    function Pick(usePretty: boolean): string:
+        Result := ''
+        if true then:
+            {$IFDEF TEMPLATES}
+            if usePretty then:
+                Result := 'pretty'
+            else:
+                {$ENDIF}
+                Result := 'plain'
+        Pick := Result
+
+    {$IFDEF TEMPLATES}
+    if Pick(true) <> 'pretty' then:
+        Halt(1)
+    if Pick(false) <> 'plain' then:
+        Halt(1)
+    {$ELSE}
+    if Pick(true) <> 'plain' then:
+        Halt(1)
+    {$ENDIF}
+    WriteLn('ok')
+`;
+    const again = layoutSource(spaced, "pascal");
+    assert.match(again.code, /else\s*\{\$ENDIF\}/i, again.code);
+    assert.doesNotMatch(again.code, /else\s+begin\s*\{\$ENDIF\}/i, again.code);
+    fpc(again.code, "ifelseoff.pas", true);
+    fpc(`{$define TEMPLATES}\n${again.code}`, "ifelseon.pas", true);
   });
 });
 

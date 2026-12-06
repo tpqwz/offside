@@ -1,0 +1,75 @@
+annotation class Mark
+
+enum class Color:
+    RED
+    GREEN
+    BLUE;
+    fun paint(): String:
+        return name.lowercase()
+
+@Mark
+fun marked(): String:
+    return "ok"
+
+fun counter(): Int:
+    val box = object:
+        var n = 0
+        fun bump(): Int:
+            n += 1
+            return n
+    return box.bump()
+
+fun none(name: String?): String:
+    return name
+        ?: "none"
+
+fun greet(name: String?): String:
+    if (name == null || name.isEmpty()):
+        return "hello"
+    return "hello, $name"
+
+fun pick(flag: Boolean?): Int:
+    val on = flag ?: false
+    return if (on) 1 else 0
+
+class Box:
+    var n: Int = 0
+    fun bump(): Int:
+        n += 1
+        return n
+
+fun read(text: String): Int:
+    return try:
+        text.toInt()
+    catch (e: NumberFormatException):
+        0
+
+fun shout(n: Int): String:
+    return when (n):
+        0 ->:
+            "empty"
+        else -> "many"
+
+fun label(n: Int): String:
+    return when (n):
+        0 -> "empty"
+        1 -> "one"
+        else -> "many"
+
+fun main():
+    val f = { x: Int -> x + 1 }
+    val items = listOf("ab", "c")
+    val n = items.map { it.length }.sum()
+    val word = "sum is ${1 + 1}"
+    if (greet("ada") != "hello, ada") throw RuntimeException("greet")
+    if (pick(null) != 0) throw RuntimeException("elvis")
+    if (label(items.size) != "many") throw RuntimeException("when")
+    if (f(1) != 2 || n != 3) throw RuntimeException("lambda")
+    if (!word.contains("2")) throw RuntimeException("template")
+    if (Box().bump() != 1) throw RuntimeException("class")
+    if (read("no") != 0 || read("4") != 4) throw RuntimeException("try")
+    if (shout(0) != "empty") throw RuntimeException("when-block")
+    if (marked() != "ok" || Color.BLUE.paint() != "blue") throw RuntimeException("mark")
+    if (counter() != 1) throw RuntimeException("object")
+    if (none(null) != "none") throw RuntimeException("elvis")
+    println("ok")

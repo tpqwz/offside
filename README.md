@@ -1,16 +1,16 @@
 # offside
 
-Version 0.1.0-alpha.2. This is alpha.
+Version 0.3.0.
 
 offside is a spaced dialect of C and Pascal. A colon and an indent stand where the host language wants braces or `begin`/`end`. The same tool reads host source into that dialect and writes the dialect back out. The host compiler is the test that it worked.
 
 Semicolons stay. `offside` is the command.
 
-## Why alpha, not beta
+## Before 1.0
 
-Beta would mean the shape of the dialect is frozen and only bugs are left. It is not. Each new body of real source still turns up a placement the converter had not seen. What is below is what this alpha has already compiled, not a promise about the next unit.
+0.3.0 is not a frozen dialect. A new body of real source can still move a placement. What is below is what this version has compiled, not a promise about the next unit.
 
-## What this alpha has compiled
+## What 0.3.0 has compiled
 
 Pascal, with Free Pascal 3.2.2:
 
@@ -20,6 +20,9 @@ Pascal, with Free Pascal 3.2.2:
 C, with gcc `-std=gnu2x`:
 
 - The SQLite amalgamation 3.54.1 round-trips with 0 errors and 0 warnings. The C target is ISO C89 through C23, plus the GNU dialect that gcc and clang share. MSVC, embedded compilers, Objective-C, and C++ are not targets.
+- Lua 5.4.7, all 34 C translation units. Each file round-trips and compiles with gcc `-std=gnu2x -Wall -Wextra -Werror`. A comment on a closing brace, including `/* FALLTHROUGH */`, stays outside that brace so gcc still sees the fall-through.
+
+`examples/probe` holds one program for each of the six languages. Each round-trips. C, Java, JavaScript, Zig, Kotlin, and Pascal compile with the host compiler and print `ok`. Those probes are not a corpus.
 
 Java, JavaScript, Zig, and Kotlin use the same layout engine. They are not the proof. Zig is `.zig` and `.szig`. Kotlin is `.kt` and `.skt`. A trailing colon opens a block. For Zig, container fields and switch prongs take commas, and `blk:` stays a label. For Kotlin, semicolons are inserted, `?:` stays elvis, string templates stay inside the string, and a lambda stays in braces. `offside run` calls `zig run` or `kotlinc` when that compiler is on the path. That call is not a corpus.
 
@@ -63,9 +66,11 @@ offside emit hello.sc          # spaced to host
 offside run hello.sc -- -O2    # spaced or host, then the compiler
 offside run demo.spas -c       # compile and stop
 offside run demo.spas -o demo  # name the binary, then run it
+offside emit demo.pas --spaced --plain
+offside emit demo.pas --spaced --map demo.map
 ```
 
-`space` and `emit` refuse compiler flags. Put those on `run`, after `--`.
+`emit --spaced` treats a host extension (`.pas`, `.c`, `.h`) as spaced source. `--map` writes `host-line spaced-line` pairs, one per generated line. `space` and `emit` refuse compiler flags. Put those on `run`, after `--`.
 
 | Extension | Source |
 | --- | --- |

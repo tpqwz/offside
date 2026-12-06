@@ -9,12 +9,12 @@ import { layoutSource } from "../lib/layout/layout.ts";
 import { toSpaced } from "../lib/layout/spaced.ts";
 import type { LangId, LayoutNote, LayoutResult } from "../lib/layout/types.ts";
 
-export const VERSION = "0.1.0-alpha.2";
+export const VERSION = "0.3.0";
 
 const HELP = `offside ${VERSION}
 
 offside run <file> [program args] [-- <compiler args>] [-- <program args>]
-offside emit <file> [--plain]
+offside emit <file> [--plain] [--spaced] [--map <file>]
 offside space <file>
 
   .sc .sjava .sjs .spas .szig .skt    spaced source
@@ -29,6 +29,8 @@ offside space <file>
   offside run demo.skt
 
   --lang c|java|javascript|pascal|zig|kotlin   ignore the extension
+  --spaced                   host extension, spaced dialect (emit and run)
+  --map <file>               write "host-line spaced-line" pairs (emit)
   --cc <compiler>            C compiler, else tcc or cc
   --keep                     leave the host file on disk
   --plain                    emit host code without #line
@@ -51,8 +53,10 @@ export interface Plan {
   file?: string;
   lang?: string;
   cc?: string;
+  map?: string;
   keep: boolean;
   plain: boolean;
+  spaced: boolean;
   verbose: boolean;
   ccFlags: string[];
   programArgs: string[];
@@ -89,6 +93,16 @@ export function parseArgs(args: string[]): { ok: true; plan: Plan } | { ok: fals
       plan.plain = true;
       continue;
     }
+    if (arg === "--spaced") {
+      plan.spaced = true;
+      continue;
+    }
+    if (arg === "--map") {
+      const value = group[++i];
+      if (!value) return { ok: false, error: "--map needs a file path." };
+      plan.map = value;
+      continue;
+    }
     if (arg === "--verbose" || arg === "-v") {
       plan.verbose = true;
       continue;
@@ -111,6 +125,12 @@ export function parseArgs(args: string[]): { ok: true; plan: Plan } | { ok: fals
   plan.file = positionals[0];
   plan.programArgs = [...positionals.slice(1), ...trailed];
   if (!plan.file) return { ok: false, error: "Missing a source file." };
+  if (plan.spaced && command === "space") {
+    return { ok: false, error: "--spaced is for emit and run." };
+  }
+  if (plan.map && command !== "emit") {
+    return { ok: false, error: "--map belongs on emit." };
+  }
   if ((command === "emit" || command === "space") && (ccFlags.length > 0 || plan.programArgs.length > 0)) {
     return { ok: false, error: `${command} only writes source. Compiler flags belong on run.` };
   }
@@ -118,7 +138,13 @@ export function parseArgs(args: string[]): { ok: true; plan: Plan } | { ok: fals
 }
 
 function emptyPlan(command: Plan["command"]): Plan {
-  return { command, keep: false, plain: false, verbose: false, ccFlags: [], programArgs: [] };
+  return { command, keep: false, plain: false, spaced: false, verbose: false, ccFlags: [], programArgs: [] };
+}
+
+function formatLineMap(lineMap: readonly number[]): string {
+  const lines: string[] = [];
+  for (let i = 1; i < lineMap.length; i++) lines.push(`${i} ${lineMap[i] || i}`);
+  return lines.length === 0 ? "" : `${lines.join("\n")}\n`;
 }
 
 let verbose = false;
@@ -457,6 +483,7 @@ export async function runPlan(plan: Plan): Promise<number> {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+  if (plan.spaced) kind = { lang: kind.lang, host: false };
   say(`${plan.command} ${kind.lang} ${kind.host ? "host" : "spaced"} ${plan.file}`);
   if (plan.command === "space") {
     const spaced = toSpaced(source, kind.lang);
@@ -477,7 +504,9 @@ export async function runPlan(plan: Plan): Promise<number> {
   const result = layoutSource(source, kind.lang);
   printNotes(sourcePath, [...spacedNotes, ...result.notes]);
   if (plan.command === "emit") {
-    process.stdout.write(renderHost(result, sourcePath, !plan.plain).code);
+    const host = renderHost(result, sourcePath, !plan.plain);
+    if (plan.map) writeFileSync(plan.map, formatLineMap(host.lineMap));
+    process.stdout.write(host.code);
     return 0;
   }
   if (kind.lang === "c") {

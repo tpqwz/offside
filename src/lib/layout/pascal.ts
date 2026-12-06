@@ -22,6 +22,42 @@ const HARD_STOP = new Set(["end", "until", "except", "finally", "else", "otherwi
 // FPC concatenates `#194#128` and `'a'#10` only when nothing, not even a space, sits between them.
 const PASCAL_LITERAL = /^(?:#(?:\$[0-9A-Fa-f]+|%[01]+|\d+)|'(?:[^']|'')*|"(?:[^"]|"")*"|\^[A-Za-z@\[\]\\^_])+$/;
 
+/** Collapse whitespace outside quotes. `'  '` is a string; `' '` is a char. */
+function collapseOutsideLiterals(text: string): string {
+  let out = "";
+  let quote: "'" | '"' | "" = "";
+  let ws = false;
+  let any = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      out += ch;
+      if (ch === quote) {
+        if (quote === "'" && text[i + 1] === "'") out += text[++i];
+        else quote = "";
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (any && ws) out += " ";
+      ws = false;
+      any = true;
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      ws = true;
+      continue;
+    }
+    if (any && ws) out += " ";
+    ws = false;
+    any = true;
+    out += ch;
+  }
+  return out.trim();
+}
+
 function joinPascal(parts: string[]): string {
   const out: string[] = [];
   for (const part of parts) {
@@ -30,7 +66,7 @@ function joinPascal(parts: string[]): string {
     if (prev !== undefined && PASCAL_LITERAL.test(prev) && PASCAL_LITERAL.test(part)) out[out.length - 1] = prev + part;
     else out.push(part);
   }
-  return out.join(" ").replace(/\s+/g, " ").trim();
+  return collapseOutsideLiterals(out.join(" "));
 }
 
 function splitTopCommas(inner: string): string[] {
@@ -87,6 +123,10 @@ class PascalBack {
   i = 0;
   mark = 0;
   trivia = 0;
+  /** How many `then`/`do` bodies are open. A bare `else` continues that body. */
+  cueDepth = 0;
+  /** Cue depth that emitted `else:` and left the following statement for that body. 0 means none. */
+  bareElseAt = 0;
 
   constructor(source: string, tokens: Tok[], notes: LayoutNote[]) {
     this.source = source;
@@ -199,7 +239,7 @@ class PascalBack {
     const word = this.word();
     if (!word) return;
     if (word === "uses" || word === "requires" || word === "contains" || word === "exports") {
-      this.line(indent, this.takeSemi());
+      this.parseClause(indent);
       return;
     }
     if (SECTION.has(word)) {
@@ -241,8 +281,19 @@ class PascalBack {
       this.i++;
       const elseEnd = this.code[this.i - 1]?.end ?? 0;
       if (word === "else" && this.at("if")) {
-        this.parseHeaded(indent, bodies);
-        this.prefixElse(indent);
+        const ifTok = this.code[this.i];
+        // `else` / `{$endif}` / `if`, and `else` / `{$else}` / `if`, are not `else if`.
+        if (ifTok && (this.endifBetween(elseEnd, ifTok.start) || this.midBetween(elseEnd, ifTok.start))) {
+          this.line(indent, `${word}:`);
+          this.pull();
+          this.flushTrivia(indent);
+          // `{$else}` starts the other branch, so the next if stays a sibling.
+          // `{$endif}` shares the next statement with this else.
+          if (this.endifBetween(elseEnd, ifTok.start)) this.bareElseAt = this.cueDepth;
+        } else {
+          this.parseHeaded(indent, bodies);
+          this.prefixElse(indent);
+        }
       } else {
         this.line(indent, `${word}:`);
         this.parseCueBody(indent + 4, bodies, elseEnd);
@@ -265,6 +316,17 @@ class PascalBack {
       this.parseTypeDecl(indent);
       return;
     }
+    if (this.statementLabel()) {
+      const name = this.code[this.i]?.text ?? "";
+      this.i += 2;
+      this.line(indent, `${name}:`);
+      if (this.curText() === ";") {
+        this.i++;
+      } else if (this.word() && !HARD_STOP.has(this.word())) {
+        this.parseItem(indent + 4, bodies);
+      }
+      return;
+    }
     const text = this.takeSemi();
     if (text) this.line(indent, text);
   }
@@ -276,6 +338,7 @@ class PascalBack {
     let forwarded = false;
     let mods = 0;
     let semiEmitted = false;
+    const trailComments: string[] = [];
     while (MODIFIER.has(this.word())) {
       const modPos = this.code[this.i]?.start ?? 0;
       // `{$IFDEF} assembler; asm` / `begin` is one branch of the body, not a header modifier.
@@ -288,13 +351,13 @@ class PascalBack {
       const nextIsMod = MODIFIER.has(this.word());
       // An `{$IF}` still open at the next declaration belongs to the body, not the header.
       const trailOpen = !nextIsMod && !!trailTok && this.conditionalDepth(this.mark, trailTok.start) > 0;
-      const trail = trailTok && !trailOpen ? this.inlineDirectives(this.mark, trailTok.start) : [];
+      const trail = trailTok && !trailOpen ? this.inlineDirectives(this.mark, trailTok.start, trailComments) : [];
       const leadText = lead.join(" ");
       const trailText = trail.join(" ");
       const sep = mods === 0 || !semiEmitted ? "; " : " ";
-      header = `${header}${sep}${leadText ? `${leadText} ` : ""}${text}`.replace(/\s+/g, " ").trim();
+      header = collapseOutsideLiterals(`${header}${sep}${leadText ? `${leadText} ` : ""}${text}`);
       if (trailText) {
-        header = `${header}; ${trailText}`.replace(/\s+/g, " ").trim();
+        header = collapseOutsideLiterals(`${header}; ${trailText}`);
         semiEmitted = true;
       } else {
         semiEmitted = false;
@@ -309,6 +372,12 @@ class PascalBack {
     const hasBody = !forwarded && bodies && !sibling && (this.looksLikeBody() || branched);
     const shown = hasBody ? `${header}:` : mods > 0 && !semiEmitted ? `${header};` : header;
     this.line(indent, shown);
+    if (trailComments.length > 0) {
+      const pad = " ".repeat(indent);
+      for (const text of trailComments) {
+        if (text) this.out.push(`${pad}${text}`);
+      }
+    }
     if (!hasBody) return;
     while (this.i < this.code.length && !this.at("begin") && !this.at("asm") && !this.at("end")) {
       if (SECTION.has(this.word()) || this.startsRoutine()) this.parseItem(indent + 4, true);
@@ -483,10 +552,75 @@ class PascalBack {
     return false;
   }
 
+  /** A comment or directive in [from, to). */
+  gapTrivia(from: number, to: number): boolean {
+    for (const item of this.tokens) {
+      if (item.start < from) continue;
+      if (item.start >= to) break;
+      if (item.kind === "comment" || item.kind === "directive") return true;
+    }
+    return false;
+  }
+
+  /**
+   * `then release;` is one statement. A colon would emit `then begin release; end`.
+   * `then Foo else` stays a block. A directive after the enclosing `end` stays a
+   * block, because that `end` is omitted and the directive would sit on this line.
+   */
+  simpleCue(cueEnd: number): boolean {
+    const start = this.code[this.i];
+    if (!start) return false;
+    if (this.openCondBetween(cueEnd, start.start) || this.gapTrivia(cueEnd, start.start)) return false;
+    const compound = new Set([
+      "begin", "if", "for", "while", "repeat", "try", "case", "with", "asm",
+      "else", "otherwise", "end", "until", "except", "finally",
+      "var", "type", "const", "label", "threadvar", "resourcestring",
+    ]);
+    if (!this.word() || compound.has(this.word())) return false;
+    let paren = 0;
+    let bracket = 0;
+    let semi = -1;
+    for (let k = this.i; k < this.code.length; k++) {
+      const tok = this.code[k];
+      if (!tok) break;
+      if (tok.text === "(") paren++;
+      else if (tok.text === ")" && paren > 0) paren--;
+      else if (tok.text === "[") bracket++;
+      else if (tok.text === "]" && bracket > 0) bracket--;
+      else if (paren === 0 && bracket === 0) {
+        const word = tok.text.toLowerCase();
+        if (tok.text === ";") {
+          semi = k;
+          break;
+        }
+        if (k > this.i && (compound.has(word) || ["else", "otherwise", "end", "until", "except", "finally"].includes(word))) {
+          return false;
+        }
+      }
+    }
+    if (semi < 0) return false;
+    const semiTok = this.code[semi];
+    if (!semiTok || this.gapTrivia(cueEnd, semiTok.start)) return false;
+    const next = this.code[semi + 1];
+    if (!next) return true;
+    const nextWord = next.text.toLowerCase();
+    if (nextWord === "else" || nextWord === "otherwise") return false;
+    // `end` is not written back. A directive after it would sit on this statement.
+    if (nextWord === "end") {
+      let after = semi + 2;
+      if (this.code[after]?.text === ";" || this.code[after]?.text === ".") after++;
+      const prev = this.code[after - 1];
+      const tail = this.code[after];
+      if (this.gapTrivia(prev?.end ?? next.end, tail?.start ?? Number.POSITIVE_INFINITY)) return false;
+    }
+    return true;
+  }
+
   parseHeaded(indent: number, bodies: boolean): void {
     const kind = this.word();
     const ifPos = this.code[this.i]?.start ?? 0;
-    const cueWord = kind === "if" || kind === "on" ? "then" : "do";
+    // `on E: Exception do` uses do. Only `if` uses then.
+    const cueWord = kind === "if" ? "then" : "do";
     const cue = this.findCue(cueWord);
     if (cue < 0) {
       this.line(indent, this.takeSemi());
@@ -497,24 +631,50 @@ class PascalBack {
     const header = this.flat(this.i, cue + 1, false);
     this.i = cue + 1;
     const cueEnd = this.code[cue]?.end ?? 0;
-    this.line(indent, header.endsWith(":") ? header : `${header}:`);
-    this.parseCueBody(indent + 4, bodies, cueEnd);
+    if (this.simpleCue(cueEnd)) {
+      const stmt = this.takeSemi();
+      this.line(indent, `${header} ${stmt}`);
+    } else {
+      this.line(indent, header.endsWith(":") ? header : `${header}:`);
+      this.parseCueBody(indent + 4, bodies, cueEnd);
+    }
     // `end; else` already closed this if. That else belongs to a case, or to an outer if.
     // `then ; else` is an empty then-statement, so the else still belongs here.
-    if ((kind === "if" || kind === "on") && (this.at("else") || this.at("otherwise")) && !this.ifAlreadyEnded() && !this.elseClosesOuter(ifPos)) {
+    // `else` after `on` belongs to `except`, not to the handler.
+    if (kind === "if" && (this.at("else") || this.at("otherwise")) && !this.ifAlreadyEnded() && !this.elseClosesOuter(ifPos)) {
       const word = this.word();
       this.i++;
       const elseEnd = this.code[this.i - 1]?.end ?? 0;
       const ifTok = this.code[this.i];
       // `else` / `{$ifdef}` / `if` is not `else if`. The ifdef has to stay between them.
       if (word === "else" && this.at("if") && ifTok && !this.openCondBetween(elseEnd, ifTok.start)) {
-        this.parseHeaded(indent, bodies);
-        this.prefixElse(indent);
+        // `else` / `{$endif}` / `if` stays two statements. Gluing it makes a
+        // dangling else when that ifdef is compiled out.
+        if (this.endifBetween(elseEnd, ifTok.start) || this.midBetween(elseEnd, ifTok.start)) {
+          this.line(indent, `${word}:`);
+          this.pull();
+          this.flushTrivia(indent);
+          // `{$endif}` shares the next statement with this else. `{$else}` does not.
+          if (this.endifBetween(elseEnd, ifTok.start)) this.bareElseAt = this.cueDepth;
+        } else {
+          this.parseHeaded(indent, bodies);
+          this.prefixElse(indent);
+        }
       } else {
         this.line(indent, `${word}:`);
         this.parseCueBody(indent + 4, bodies, elseEnd);
       }
     }
+  }
+
+  /** `{$else}` or `{$elseif}` between `else` and `if` starts the other branch. */
+  midBetween(fromPos: number, toPos: number): boolean {
+    for (const item of this.tokens) {
+      if (item.start < fromPos) continue;
+      if (item.start >= toPos) break;
+      if (item.kind === "directive" && /^\{\$\s*(else|elseif)\b/i.test(item.text.trim())) return true;
+    }
+    return false;
   }
 
   /** An `{$endif}` sits between the cue and this `begin`, so the block is the shared else body. */
@@ -575,6 +735,15 @@ class PascalBack {
 
   /** One `then`/`do`/`else` body. An `{$if}` opened after the cue can hold several arms. */
   parseCueBody(indent: number, bodies: boolean, cueEnd: number): void {
+    this.cueDepth++;
+    try {
+      this.parseCueBodyAt(indent, bodies, cueEnd);
+    } finally {
+      this.cueDepth--;
+    }
+  }
+
+  parseCueBodyAt(indent: number, bodies: boolean, cueEnd: number): void {
     this.pull();
     const beginPos = this.code[this.i]?.start ?? 0;
     if (this.at("begin") && this.endifBetween(cueEnd, beginPos)) {
@@ -602,7 +771,8 @@ class PascalBack {
       if (this.i === before) this.i++;
     };
     parseArm();
-    while (this.pendingContinuesArm(cueEnd) || this.elseArmAhead(cueEnd)) {
+    while (this.pendingContinuesArm(cueEnd) || this.elseArmAhead(cueEnd) || this.bareElseAt === this.cueDepth) {
+      if (this.bareElseAt === this.cueDepth) this.bareElseAt = 0;
       arms = true;
       parseArm();
     }
@@ -661,6 +831,8 @@ class PascalBack {
       this.pull();
       if (!this.word() || this.at("end")) break;
       if (this.at("else") || this.at("otherwise")) {
+        const elseAt = this.code[this.i]?.start ?? 0;
+        const wrap = this.wrappingEndif(elseAt);
         armOpen = false;
         const word = this.word();
         this.i++;
@@ -668,10 +840,18 @@ class PascalBack {
         if (this.at("begin")) this.unwrapArm(indent + 8, bodies);
         else if (!this.at("end") && !this.looksLikeCaseLabel()) {
           this.parseItem(indent + 8, bodies);
-          // One arm stays on the old path: an `{$endif}` that closes the else has to
-          // stay beside `else`, not inside a begin the forward pass would insert.
-          // Further statements still belong to the else, up to the case `end`.
-          if (this.word() && !this.at("end") && !this.at("else") && !this.at("otherwise")) {
+          // Further statements belong to the else. An {$ENDIF} that closes an
+          // {$IFDEF} opened before `else` stays beside `else`, or the arm's
+          // `end` survives when that branch is compiled out.
+          if (wrap >= 0) {
+            while (this.i < this.code.length && !this.at("end") && !this.at("else") && !this.at("otherwise")) {
+              const next = this.code[this.i];
+              if (!next || next.start >= wrap) break;
+              const before = this.i;
+              this.parseItem(indent + 8, bodies);
+              if (this.i === before) this.i++;
+            }
+          } else if (this.word() && !this.at("end") && !this.at("else") && !this.at("otherwise")) {
             this.parseSequence(indent + 8, new Set(["end"]), bodies);
           }
         }
@@ -735,9 +915,13 @@ class PascalBack {
 
   parseSection(indent: number, bodies: boolean, stopHere?: () => boolean): void {
     const kind = this.word();
+    const sectionEnd = this.code[this.i]?.end ?? 0;
     this.line(indent, kind);
     this.i++;
     while (this.i < this.code.length) {
+      // An {$endif} here closes a conditional opened before this section.
+      // Leave it for the parent so the next declaration is not another item.
+      if (this.sectionClosed(sectionEnd)) break;
       this.pull();
       const word = this.word();
       if (!word) break;
@@ -749,6 +933,13 @@ class PascalBack {
         continue;
       }
       if (this.endsSection(word)) break;
+      // `cvar` / `external` before `Name : Type` is its own line, so a comment
+      // between `external` and the name stays in front of the name.
+      if (word === "cvar" || (word === "external" && this.externalVar())) {
+        this.line(indent + 4, this.markOpen(word));
+        this.i++;
+        continue;
+      }
       const text = kind === "type" ? this.takeSemi() : this.takeBalanced();
       if (text && kind !== "type" && this.spreadInit(indent + 4, text)) continue;
       if (text) this.line(indent + 4, text);
@@ -826,9 +1017,15 @@ class PascalBack {
     }
     // Flat the left side first. A directive sitting between `=` and the type
     // (`{$ifdef}Name{$else}range{$endif}`) belongs to this declaration.
+    // A `//` note between enum items stays between them. One line would hoist it.
+    const end = this.clauseEnd();
+    if (this.clauseSplits(from, end)) {
+      this.emitSplit(indent, from, end);
+      return;
+    }
     const left = this.flat(from, eq + 1);
     const rest = this.takeBalanced();
-    const text = `${left} ${rest}`.replace(/\s+/g, " ").trim();
+    const text = collapseOutsideLiterals(`${left} ${rest}`);
     if (text) this.line(indent, text);
   }
 
@@ -904,6 +1101,13 @@ class PascalBack {
     return word === "begin" || word === "asm" || SECTION.has(word) || this.startsRoutine();
   }
 
+  /** `SuiteLabel:` then a statement. The colon is not `:=`, and the name is not a keyword. */
+  statementLabel(): boolean {
+    const name = this.code[this.i];
+    const colon = this.code[this.i + 1];
+    return !!name && name.kind === "ident" && colon?.text === ":";
+  }
+
   /** `Name = class|record|objcclass...` outside a `type` section, as in Objective-Pascal includes. */
   looksLikeTypeDecl(): boolean {
     let i = this.i;
@@ -956,12 +1160,59 @@ class PascalBack {
     );
   }
 
+  /**
+   * The host declaration had no semicolon. Emit drops this comment and does
+   * not insert one. A declaration that had a semicolon is left unmarked, and
+   * emit puts that semicolon back.
+   */
+  markOpen(text: string): string {
+    if (!text.trim() || text.includes("{offside:open}")) return text;
+    return `${text.replace(/\s+$/, "")} {offside:open}`;
+  }
+
+  /** `external` immediately before `Name : Type`, not `external name` or `external;`. */
+  externalVar(): boolean {
+    const name = this.code[this.i + 1];
+    const colon = this.code[this.i + 2];
+    return !!name && !!colon && name.kind === "ident" && colon.text === ":";
+  }
+
+  /**
+   * A new section, or `cvar`, ends a declaration that never closed itself.
+   * `= type Integer` keeps `type`: that keyword is the value, not the next section.
+   */
+  declBoundary(): boolean {
+    const word = this.word();
+    if (
+      word === "cvar" || word === "const" || word === "var" || word === "label" ||
+      word === "threadvar" || word === "resourcestring" || word === "implementation" ||
+      word === "initialization" || word === "finalization" || word === "uses"
+    ) {
+      return true;
+    }
+    if (word !== "type") return false;
+    const prev = this.code[this.i - 1]?.text;
+    return prev !== "=" && prev !== ":";
+  }
+
+  /** `A = 1` / `B = 2` and `A: integer` / `B: integer`, with no semicolon between them. */
+  nextBareDecl(sawEq: boolean, sawColon: boolean): boolean {
+    const tok = this.code[this.i];
+    const next = this.code[this.i + 1];
+    if (!tok || !next || tok.kind !== "ident") return false;
+    if (next.text === "=" && sawEq) return true;
+    if (next.text === ":" && (sawColon || sawEq)) return true;
+    return false;
+  }
+
   /** Like takeSemi, but semicolons inside record/object/class/begin/case/try/asm do not end it. */
   takeBalanced(): string {
     const from = this.i;
     let paren = 0;
     let bracket = 0;
     let ends = 0;
+    let sawEq = false;
+    let sawColon = false;
     const opensEnd = new Set(["record", "begin", "try", "asm"]);
     while (this.i < this.code.length) {
       const tok = this.code[this.i];
@@ -984,6 +1235,16 @@ class PascalBack {
         // The last semicolon is a real terminator and is stripped below.
         this.i++;
         continue;
+      } else if (paren === 0 && bracket === 0 && ends === 0 && this.i > from && this.statementBoundary(from, this.i)) {
+        // {$endif} closed a conditional that was already open. The next
+        // declaration is another include section, not this const's class body.
+        const body = this.flat(from, this.i, false);
+        this.parkBoundary(this.i);
+        return this.markOpen(body);
+      } else if (paren === 0 && bracket === 0 && ends === 0 && this.i > from && this.nextBareDecl(sawEq, sawColon)) {
+        return this.markOpen(this.flat(from, this.i, false));
+      } else if (paren === 0 && bracket === 0 && ends === 0 && this.i > from && this.declBoundary()) {
+        return this.markOpen(this.flat(from, this.i, false));
       } else if (paren === 0 && bracket === 0 && opens) {
         ends++;
       } else if (paren === 0 && bracket === 0 && word === "end" && ends > 0) {
@@ -993,15 +1254,129 @@ class PascalBack {
         this.i++;
         return body;
       } else if (this.i > from && paren === 0 && bracket === 0 && ends === 0 && HARD_STOP.has(word)) {
-        return this.flat(from, this.i);
+        return this.markOpen(this.flat(from, this.i));
       }
+      if (paren === 0 && bracket === 0 && ends === 0 && text === "=") sawEq = true;
+      if (paren === 0 && bracket === 0 && ends === 0 && text === ":") sawColon = true;
       this.i++;
     }
-    return this.flat(from, this.i);
+    return this.markOpen(this.flat(from, this.i));
   }
 
   takeSemi(): string {
     return this.takeUntil(HARD_STOP);
+  }
+
+  /**
+   * Index of the semicolon that ends a uses clause, or of a stop that ends it
+   * without a semicolon. Does not consume.
+   */
+  clauseEnd(): number {
+    const from = this.i;
+    let i = from;
+    let paren = 0;
+    let bracket = 0;
+    while (i < this.code.length) {
+      const tok = this.code[i];
+      if (!tok) break;
+      const word = tok.text.toLowerCase();
+      if (tok.text === "(") paren++;
+      else if (tok.text === ")" && paren > 0) paren--;
+      else if (tok.text === "[") bracket++;
+      else if (tok.text === "]" && bracket > 0) bracket--;
+      else if (paren === 0 && bracket === 0 && tok.text === ";" && this.sameDeclArm(from, i)) {
+        i++;
+        continue;
+      } else if (paren === 0 && bracket === 0 && i > from && this.statementBoundary(from, i)) {
+        return i;
+      } else if (paren === 0 && bracket === 0 && tok.text === ";") {
+        return i;
+      } else if (i > from && paren === 0 && bracket === 0 && HARD_STOP.has(word)) {
+        return i;
+      }
+      i++;
+    }
+    return i;
+  }
+
+  /** A `{` or `//` comment sits between the clause keyword and its semicolon. */
+  clauseSplits(from: number, end: number): boolean {
+    const kw = this.code[from];
+    const stop = this.code[end];
+    if (!kw || !stop || stop.text !== ";" || this.sameDeclArm(from, end) || this.endifBeforeSemi(from, end)) return false;
+    const toPos = stop.start;
+    for (const item of this.tokens) {
+      if (item.start < kw.end) continue;
+      if (item.start >= toPos) break;
+      if (item.kind === "comment") return true;
+    }
+    return false;
+  }
+
+  /**
+   * `uses` then a comment then unit names. The comment is its own line, after
+   * the keyword, so a `//` note cannot swallow the names and emit cannot see a
+   * bare `uses` with the names already past it.
+   */
+  parseClause(indent: number): void {
+    const from = this.i;
+    const end = this.clauseEnd();
+    if (!this.clauseSplits(from, end)) {
+      this.line(indent, this.takeSemi());
+      return;
+    }
+    this.emitSplit(indent, from, end);
+  }
+
+  /** Code runs stay on one line. A comment between them becomes the next line. */
+  emitSplit(indent: number, from: number, end: number): void {
+    this.i = from;
+    const parts: string[] = [];
+    const emitParts = (): void => {
+      if (parts.length === 0) return;
+      const text = joinPascal(parts);
+      parts.length = 0;
+      this.line(indent, text);
+    };
+    const writeComment = (text: string): void => {
+      emitParts();
+      const trimmed = text.replace(/[ \t]+$/g, "").trim();
+      if (!trimmed) return;
+      this.out.push(`${" ".repeat(indent)}${trimmed}`);
+    };
+    while (this.i < this.code.length && this.i <= end) {
+      const tok = this.code[this.i];
+      if (!tok) break;
+      this.drainClauseGap(tok.start, parts, writeComment);
+      if (this.i === end) {
+        if (tok.text === ";") {
+          if (this.mark < tok.end) this.mark = tok.end;
+          this.i++;
+        }
+        break;
+      }
+      parts.push(tok.text);
+      if (this.mark < tok.end) this.mark = tok.end;
+      this.i++;
+    }
+    emitParts();
+  }
+
+  /** Comments in the gap become their own lines. Directives stay on the code line. */
+  drainClauseGap(until: number, parts: string[], onComment: (text: string) => void): void {
+    while (this.trivia < this.tokens.length) {
+      const item = this.tokens[this.trivia];
+      if (!item || item.start >= until) break;
+      if (item.start < this.mark) {
+        this.trivia++;
+        continue;
+      }
+      this.trivia++;
+      if (item.end > this.mark) this.mark = item.end;
+      if (item.kind === "comment") onComment(item.text);
+      else if (item.kind === "directive") parts.push(item.text.trim());
+    }
+    if (until > this.mark) this.mark = until;
   }
 
   /** Text up to a depth-0 semicolon or stop word. The semicolon is consumed; a stop word is not. */
@@ -1033,9 +1408,11 @@ class PascalBack {
         this.i++;
         return text;
       } else if (this.i > from && paren === 0 && bracket === 0 && stops.has(word)) {
-        // `{$IFDEF}` between a statement and `else`/`end` belongs to the next line, not the statement.
-        const text = this.flat(from, this.i, false);
-        this.parkBoundary(this.i);
+        // `{$IFDEF}` before else stays outside. `{$I %FPCVERSION%}` is the expression.
+        const prev = this.code[this.i - 1];
+        const keep = !!prev && this.includeOnlyGap(prev.end, tok.start);
+        const text = this.flat(from, this.i, keep);
+        if (!keep) this.parkBoundary(this.i);
         return text;
       }
       this.i++;
@@ -1234,7 +1611,7 @@ class PascalBack {
   }
 
   /** A `{$...}` between two tokens of one statement stays in that statement. */
-  inlineDirectives(fromPos: number, toPos: number): string[] {
+  inlineDirectives(fromPos: number, toPos: number, comments?: string[]): string[] {
     this.pullUntil(fromPos);
     const inline: string[] = [];
     while (this.trivia < this.tokens.length) {
@@ -1246,7 +1623,11 @@ class PascalBack {
       }
       this.trivia++;
       if (item.kind === "directive") inline.push(item.text.trim());
-      else if (item.kind === "comment") this.triviaLines.push(item.text.replace(/[ \t]+$/g, "").trim());
+      else if (item.kind === "comment") {
+        const text = item.text.replace(/[ \t]+$/g, "").trim();
+        if (comments) comments.push(text);
+        else this.triviaLines.push(text);
+      }
     }
     if (toPos > this.mark) this.mark = toPos;
     return inline;
@@ -1294,6 +1675,30 @@ class PascalBack {
     const pad = " ".repeat(indent);
     for (const text of this.pendingAfter) this.out.push(`${pad}${text}`);
     this.pendingAfter.length = 0;
+  }
+
+  /**
+   * An `{$endif}` after the section keyword closes a conditional that was already
+   * open. The next declaration belongs to the surrounding include, not this section.
+   * An `{$if}` opened after the keyword does not count:
+   * `const X = {$ifdef} 1 {$else} 2 {$endif}` stays one const.
+   */
+  sectionClosed(sectionEnd: number): boolean {
+    const tok = this.code[this.i];
+    if (!tok) return false;
+    let depth = 0;
+    for (const item of this.tokens) {
+      if (item.start < sectionEnd) continue;
+      if (item.start >= tok.start) break;
+      if (item.kind !== "directive") continue;
+      const text = item.text.trim().toLowerCase();
+      if (/^\{\$\s*(if|ifdef|ifndef|ifopt|ifc)\b/.test(text)) depth++;
+      else if (/^\{\$\s*(endif|ifend)\b/.test(text)) {
+        if (depth === 0) return true;
+        depth--;
+      }
+    }
+    return false;
   }
 
   /** `{$ELSE}`/`{$ENDIF}` with no `{$IF}` open in this statement ends it. An `{$IF}` in the gap before the statement counts as open, so `stdcall{$ELSE}cdecl` stays one header. */
@@ -1348,7 +1753,7 @@ class PascalBack {
     const last = this.code[index - 1];
     if (!last) return false;
     const op = new Set([
-      ":=", "=", "<", ">", "<=", ">=", "<>", "+", "-", "*", "/", ".", "^", ",", "(", "[",
+      ":=", "=", "<", ">", "<=", ">=", "<>", "><", "+", "-", "*", "/", ".", "^", ",", "(", "[",
       "and", "or", "xor", "div", "mod", "shl", "shr", "not", "in", "is", "as", "to", "downto",
     ]);
     return !op.has(last.text.toLowerCase());
@@ -1419,6 +1824,24 @@ class PascalBack {
     return this.bodyCloseAt(cueEnd) >= 0;
   }
 
+  /** Start of the {$ENDIF} that closes a conditional already open at `from`. */
+  wrappingEndif(from: number): number {
+    const base = this.conditionalDepth(0, from);
+    if (base <= 0) return -1;
+    let depth = base;
+    for (const item of this.tokens) {
+      if (item.start < from) continue;
+      if (item.kind !== "directive") continue;
+      const text = item.text.trim().toLowerCase();
+      if (/^\{\$\s*(if|ifdef|ifndef|ifopt|ifc)\b/.test(text)) depth++;
+      else if (/^\{\$\s*(endif|ifend)\b/.test(text)) {
+        if (depth <= base) return item.start;
+        depth--;
+      }
+    }
+    return -1;
+  }
+
   /** End offset of the `{$endif}` that closes the conditional opened after `cueEnd`. */
   bodyCloseAt(cueEnd: number): number {
     const next = this.code[this.i];
@@ -1466,6 +1889,20 @@ class PascalBack {
     this.pendingAfter.splice(0, used);
   }
 
+  /** Every directive in the gap is {$I} or {$INCLUDE}. {$I+} and {$IF} are not includes. */
+  includeOnlyGap(fromPos: number, toPos: number): boolean {
+    let saw = false;
+    for (const item of this.tokens) {
+      if (item.start < fromPos) continue;
+      if (item.start >= toPos) break;
+      if (item.kind !== "directive") continue;
+      const text = item.text.trim().toLowerCase();
+      if (!/^\{\$\s*include\b/.test(text) && !/^\{\$\s*i(?![a-z_+\-])/.test(text)) return false;
+      saw = true;
+    }
+    return saw;
+  }
+
   /** Keep a branch directive after the statement so it is not glued into the statement. The next line indents it. */
   parkBoundary(index: number): void {
     const tok = this.code[index];
@@ -1504,7 +1941,7 @@ class PascalBack {
     const pad = " ".repeat(indent);
     const inner = " ".repeat(indent + 4);
     for (const header of headers) this.out.push(`${pad}${header}`);
-    const head = text.slice(0, open + 1).replace(/\s+/g, " ").trim();
+    const head = collapseOutsideLiterals(text.slice(0, open + 1));
     this.out.push(`${pad}${head}`);
     parts.forEach((part, i) => {
       const comma = i < parts.length - 1 ? "," : "";
@@ -1517,7 +1954,7 @@ class PascalBack {
   }
 
   line(indent: number, text: string): void {
-    const trimmed = text.replace(/\s+/g, " ").trim();
+    const trimmed = collapseOutsideLiterals(text);
     const mine = this.afterLines.map((item) => item.text);
     this.afterLines.length = 0;
     this.flushPending(indent);

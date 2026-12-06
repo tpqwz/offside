@@ -1,0 +1,19 @@
+{$mode objfpc}{$H+}
+
+unit Boxes
+
+interface
+
+type
+    TBox = class:
+        public
+            N: Integer
+            procedure Bump
+            property Value: Integer read N write N
+
+implementation
+
+procedure TBox.Bump:
+    N := N + 1
+
+end.

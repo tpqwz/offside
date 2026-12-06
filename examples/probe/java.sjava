@@ -1,0 +1,50 @@
+interface Adder:
+    int plus(int a, int b)
+
+enum Kind:
+    ONE,
+    TWO
+
+record Pair(int a, int b):
+    int sum():
+        return a + b
+
+class Sum implements Adder:
+    public int plus(int a, int b):
+        return a + b
+
+class Probe:
+    static int pick(boolean flag):
+        return flag ?
+            1 :
+            0
+
+    public static void main(String[] args):
+        int[] xs = {1, 2, 3}
+        int n = 0
+        for (int x : xs):
+            n += x
+        try:
+            if (args.length > 0):
+                n += Integer.parseInt(args[0])
+        catch (NumberFormatException e):
+            n += 0
+        switch (n):
+            case 6:
+                System.out.println("ok")
+                break
+            default:
+                System.out.println("no " + n)
+                break
+        if (pick(true) != 1):
+            throw new RuntimeException("pick")
+        if (Kind.ONE.ordinal() != 0):
+            throw new RuntimeException("enum")
+        if (new Pair(2, 4).sum() != 6):
+            throw new RuntimeException("record")
+        Adder add = (a, b) -> a + b
+        Adder anon = new Adder():
+            public int plus(int a, int b):
+                return a + b
+        if (new Sum().plus(1, 2) != 3 || add.plus(2, 3) != 5 || anon.plus(3, 4) != 7):
+            throw new RuntimeException("interface")

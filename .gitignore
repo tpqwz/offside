@@ -5,5 +5,7 @@ node_modules/
 *.compiled
 dist/
 c/build/
+editors/tree-sitter/build/
+editors/zed/offside/grammars/
 examples/cli/build/
 /cite/

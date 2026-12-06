@@ -1,0 +1,118 @@
+const std = @import("std")
+
+const Color = enum:
+    red,
+    green,
+    blue,
+
+const Fail = error:
+    Boom,
+    Nope,
+
+pub fn clamp(n: i32) i32:
+    if (n < 0):
+        return 0
+    else if (n > 9):
+        return 9
+    else:
+        return n
+
+pub fn sum(items: []const i32) i32:
+    var total: i32 = 0
+    for (items) |x|:
+        total += x
+    return total
+
+const Packed = packed struct:
+    a: u1,
+    b: u7,
+
+pub fn guard(a: ?i32) i32:
+    if (a) |v|:
+        return v
+    return 0
+
+pub fn boom() Fail!void:
+    errdefer:
+        _ = 1
+    return error.Boom
+
+const Slot = union(enum):
+    int: i32,
+    none,
+
+pub fn slotValue(n: i32) i32:
+    const s = Slot{ .int = n }
+    return switch (s):
+        .int => |v| v,
+        .none => 0,
+
+pub fn count(limit: i32) i32:
+    var i: i32 = 0
+    var n: i32 = 0
+    while (i < limit) : (i += 1):
+        if (i == 1):
+            continue
+        n += 1
+    return n
+
+pub fn walk(items: []const i32) i32:
+    var total: i32 = 0
+    for (items, 0..) |item, i|:
+        if (i == 0):
+            continue
+        total += item
+    return total
+
+pub fn scan(items: []const i32) i32:
+    var i: usize = 0
+    blk: while (i < items.len) : (i += 1):
+        if (items[i] < 0):
+            break :blk
+    else:
+        return 0
+    return 1
+
+pub fn maybe(a: ?i32) i32:
+    const n = a orelse:
+        return 0
+    return n + 2
+
+pub fn labeled(n: i32) i32:
+    const x = blk:
+        break :blk n
+    return switch (n):
+        0 => 0,
+        1 => x,
+        else => n,
+
+pub fn main() void:
+    const c = Color.red
+    _ = c
+    _ = clamp(3)
+    _ = sum(&[_]i32{ 1, 2, 3 })
+    _ = labeled(1)
+    if (count(3) != 2 or slotValue(4) != 4):
+        return
+    if (walk(&[_]i32{ 1, 2, 3 }) != 5 or scan(&[_]i32{ 1, -1 }) != 1 or maybe(null) != 0):
+        return
+    var saw = false
+    boom() catch |err|:
+        saw = err == error.Boom
+    const bits = Packed{ .a = 1, .b = 2 }
+    if (!saw):
+        return
+    if (guard(4) != 4 or bits.b != 2):
+        return
+    std.debug.print("ok\n", .{})
+
+test "probe":
+    try std.testing.expect(clamp(12) == 9)
+    try std.testing.expect(sum(&[_]i32{ 1, 2, 3 }) == 6)
+    try std.testing.expect(labeled(0) == 0)
+    try std.testing.expect(count(3) == 2)
+    try std.testing.expect(slotValue(4) == 4)
+    try std.testing.expect(walk(&[_]i32{ 1, 2, 3 }) == 5)
+    try std.testing.expect(scan(&[_]i32{ 1, -1 }) == 1)
+    try std.testing.expect(maybe(null) == 0)
+    try std.testing.expect(maybe(4) == 6)

@@ -162,8 +162,12 @@ interface Frame {
   bodyCond: number;
   /** Body begin/end live inside `{$IF}` branches, so the routine must not grow its own. */
   skipShell: boolean;
+  /** `procedure ...; assembler` — the body is `asm`, not an inserted `begin`. */
+  assembler: boolean;
   /** Kotlin enum constant with a class body. Closes with `},` or `};`. */
   kotlinEnumConst?: boolean;
+  /** A JavaScript method inside an object literal. Its body is not another field. */
+  hidesInit?: boolean;
 }
 
 function groupLines(source: string, tokens: Tok[]): LogicalLine[] {
@@ -220,6 +224,12 @@ function groupLines(source: string, tokens: Tok[]): LogicalLine[] {
 
   for (const tok of tokens) {
     applyGap(source.slice(pos, tok.start), tok);
+    // A comment, string, or directive keeps its newlines inside the token.
+    // The gap splitter never sees them, so later lines would map short.
+    const body = source.slice(tok.start, tok.end);
+    for (let c = 0; c < body.length; c++) {
+      if (body[c] === "\n") lineNo++;
+    }
     pos = tok.end;
   }
   applyGap(source.slice(pos), null);
@@ -256,10 +266,14 @@ function indentOf(line: LogicalLine): number {
 }
 
 function headerName(tokens: Tok[]): string {
+  const control = new Set(["if", "else", "otherwise", "while", "for", "with", "on", "repeat", "case", "try"]);
   const paren = tokens.findIndex((t) => t.text === "(");
   if (paren > 0) {
     const prev = tokens[paren - 1];
-    if (prev && (prev.kind === "ident" || prev.kind === "keyword")) return `${prev.text}()`;
+    // `if (` is a condition. A later call (`Assigned (`) is not the frame name:
+    // that name is not a statement, so the semicolon stays inside a wrapped {$ENDIF}.
+    const guarded = tokens.slice(0, paren).some((t) => t.kind === "keyword" && control.has(t.text.toLowerCase()));
+    if (!guarded && prev && prev.kind === "ident") return `${prev.text}()`;
   }
   const skip = new Set([
     "int", "void", "char", "long", "short", "float", "double", "signed", "unsigned",
@@ -429,6 +443,25 @@ function controlContinues(code: Tok[], ahead: Tok[], lineIndent: number): boolea
   return !!first && first.col > lineIndent;
 }
 
+/** `if ... then Halt(1)` is finished. A directive after it is the next statement. */
+function pascalCueHasStatement(code: Tok[]): boolean {
+  let paren = 0;
+  let bracket = 0;
+  for (let i = 0; i < code.length; i++) {
+    const tok = code[i];
+    if (!tok) continue;
+    if (tok.text === "(") paren++;
+    else if (tok.text === ")" && paren > 0) paren--;
+    else if (tok.text === "[") bracket++;
+    else if (tok.text === "]" && bracket > 0) bracket--;
+    else if (paren === 0 && bracket === 0) {
+      const word = tok.text.toLowerCase();
+      if ((word === "then" || word === "do") && i + 1 < code.length) return true;
+    }
+  }
+  return false;
+}
+
 type BraceKind = "init" | "stmt";
 
 interface LayoutState {
@@ -518,6 +551,9 @@ function classify(line: LogicalLine, state: LayoutState, hangText: string, label
       const isLast = n === code.length - 1;
       if (ternary > 0) ternary--;
       else if (isLast && atStatementLevel(braces, braceParen, paren, bracket)) blockColon = true;
+      else if (isLast && lang === "javascript" && code[n - 1]?.text === ")" && braces.at(-1) === "init" && bracket === 0) {
+        blockColon = true;
+      }
     }
   }
   const opens = opensBlock(code, blockColon, labelColon, lang);
@@ -728,6 +764,8 @@ function renderLine(
   for (let n = 0; n < code.length; n++) {
     const tok = code[n];
     if (!tok) continue;
+    // A declaration the host left unterminated. Drop the mark; do not invent a semicolon.
+    if (tok.kind === "comment" && tok.text.replace(/\s+/g, "") === "{offside:open}") continue;
     push(line.gaps[n] ?? "", false);
     const colonHere = n === lastCode && tok.text === ":";
     if (colonHere && colon === "brace") {
@@ -847,8 +885,8 @@ const PASCAL_BARE = new Set([
   "var", "type", "const", "label", "threadvar", "resourcestring",
   "public", "private", "protected", "published", "strict", "strict private",
   "strict protected", "required", "optional", "interface", "implementation",
-  "initialization", "finalization", "contains", "requires", "begin", "asm",
-  "repeat", "try", "except", "finally", "else", "otherwise",
+  "initialization", "finalization", "contains", "requires", "uses", "exports",
+  "begin", "asm", "repeat", "try", "except", "finally", "else", "otherwise",
 ]);
 
 function foldText(token: Tok | undefined): string {
@@ -857,6 +895,161 @@ function foldText(token: Tok | undefined): string {
 
 function pascalWords(code: Tok[]): string[] {
   return code.filter((tok) => tok.kind !== "directive" && tok.text !== ":").map((tok) => tok.text.toLowerCase());
+}
+
+const ARM_SHELL = new Set(["begin", "asm", "var", "const", "type", "label", "resourcestring"]);
+
+const EXPR_CONT = new Set([
+  "(", "[", ".", "^", "+", "-", "*", "/",
+  "=", "<", ">", "<>", "<=", ">=", "><", ":=",
+  "div", "mod", "and", "or", "xor", "shl", "shr", "in", "as", "is",
+]);
+
+function exprContinues(tok: Tok | undefined): boolean {
+  if (!tok || tok.kind === "directive" || tok.kind === "comment") return false;
+  return EXPR_CONT.has(tok.text.toLowerCase());
+}
+
+function firstValue(tokens: Tok[]): Tok | undefined {
+  return tokens.find((tok) => tok.kind !== "directive" && tok.kind !== "comment");
+}
+
+function followingExprContinues(lines: LogicalLine[], from: number): boolean {
+  for (let i = from; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const kind = lineKind(line);
+    if (kind === "blank" || kind === "comment" || kind === "directive") continue;
+    if (kind !== "code") continue;
+    return exprContinues(firstValue(codeTokens(line)));
+  }
+  return false;
+}
+
+/** `Dest := {$IFDEF} Name` / `{$ELSE}` / `Other {$ENDIF}(Arg)` is one cast.
+ *  A semicolon on the first arm splits it. A finished value (`N := {$IFDEF} 1` / `{$ENDIF}`) keeps its semicolon. */
+function pascalIfdefExprContinues(lines: LogicalLine[], index: number, code: Tok[]): boolean {
+  let paren = 0;
+  let bracket = 0;
+  let cond = 0;
+  let splitAt = -1;
+  let awaitOpen = false;
+  for (const tok of code) {
+    if (tok.text === "(") paren++;
+    else if (tok.text === ")" && paren > 0) paren--;
+    else if (tok.text === "[") bracket++;
+    else if (tok.text === "]" && bracket > 0) bracket--;
+    else if (tok.kind === "directive") {
+      const role = condKind(tok.text);
+      if (role === "open") {
+        if (awaitOpen && paren === 0 && bracket === 0) splitAt = cond;
+        cond++;
+      } else if (role === "close" && cond > 0) {
+        cond--;
+        if (cond <= splitAt) splitAt = -1;
+      }
+      awaitOpen = false;
+      continue;
+    }
+    if (paren === 0 && bracket === 0 && (tok.text === ":=" || tok.text === "=")) {
+      awaitOpen = true;
+      continue;
+    }
+    awaitOpen = false;
+  }
+  if (splitAt < 0 || cond <= splitAt) return false;
+  let depth = cond;
+  for (let i = index + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const kind = lineKind(line);
+    if (kind === "blank" || kind === "comment") continue;
+    const tokens = codeTokens(line);
+    if (kind === "directive") {
+      const role = condKind(tokens.map((tok) => tok.text).join(""));
+      if (role === "open") depth++;
+      else if (role === "close" && depth > 0) {
+        depth--;
+        if (depth <= splitAt) return followingExprContinues(lines, i + 1);
+      }
+      continue;
+    }
+    for (let t = 0; t < tokens.length; t++) {
+      const tok = tokens[t];
+      if (tok?.kind !== "directive") continue;
+      const role = condKind(tok.text);
+      if (role === "open") depth++;
+      else if (role === "close" && depth > 0) {
+        depth--;
+        if (depth <= splitAt) {
+          const rest = firstValue(tokens.slice(t + 1));
+          return rest ? exprContinues(rest) : followingExprContinues(lines, i + 1);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** A sibling {$else} that is itself begin/asm (or a declaration section) already has a shell. */
+function branchArmsShelled(lines: LogicalLine[], index: number, around: number): boolean {
+  if (around <= 0) return false;
+  let depth = around;
+  let check = false;
+  for (let i = index + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const kind = lineKind(line);
+    if (kind === "blank" || kind === "comment") continue;
+    if (kind === "directive") {
+      const role = condKind(line.tokens.map((tok) => tok.text).join(""));
+      if (role === "open") depth++;
+      else if (role === "close") {
+        depth--;
+        if (depth < around) return true;
+      } else if (role === "mid" && depth === around) check = true;
+      continue;
+    }
+    if (check) {
+      const word = pascalWords(codeTokens(line))[0] ?? "";
+      if (!ARM_SHELL.has(word)) return false;
+      check = false;
+    }
+  }
+  return true;
+}
+
+function labelNameLine(code: Tok[]): boolean {
+  if (code.length === 0) return false;
+  let any = false;
+  for (const tok of code) {
+    if (tok.text === ",") continue;
+    if (tok.kind === "ident" || tok.kind === "number") {
+      any = true;
+      continue;
+    }
+    return false;
+  }
+  return any;
+}
+
+/** `label` / `Fail` is still the declaration. A bare name must not open `begin`. */
+function labelContinuation(lines: LogicalLine[], index: number, code: Tok[]): boolean {
+  const line = lines[index];
+  if (!line || !labelNameLine(code)) return false;
+  const indent = indentOf(line);
+  for (let i = index - 1; i >= 0; i--) {
+    const prev = lines[i];
+    if (!prev) continue;
+    const kind = lineKind(prev);
+    if (kind === "blank" || kind === "comment" || kind === "directive") continue;
+    if (kind !== "code") return false;
+    const prevCode = codeTokens(prev);
+    const head = pascalWords(prevCode)[0] ?? "";
+    if (head === "label") return indent > indentOf(prev);
+    if (!labelNameLine(prevCode)) return false;
+  }
+  return false;
 }
 
 /** The block colon is the header semicolon, unless that semicolon is already in front of a trailing directive. */
@@ -869,6 +1062,34 @@ function routineColon(code: Tok[]): "semi" | "drop" {
   return "semi";
 }
 
+/** `BVal.Operator` is a field. A routine word counts only when it is not a selector. */
+function bareWord(code: Tok[], word: string): boolean {
+  for (let i = 0; i < code.length; i++) {
+    const tok = code[i];
+    if (!tok || tok.kind === "directive") continue;
+    if (tok.text.toLowerCase() !== word) continue;
+    if (code[i - 1]?.text === ".") continue;
+    return true;
+  }
+  return false;
+}
+
+/** A unit initialization is a `begin:` nothing encloses and nothing follows. */
+function beginClosesUnit(logical: LogicalLine[], index: number, indent: number, enclosed: boolean): boolean {
+  if (enclosed) return false;
+  for (let i = index + 1; i < logical.length; i++) {
+    const line = logical[i];
+    if (!line || lineKind(line) !== "code") continue;
+    if (indentOf(line) <= indent) return false;
+  }
+  return true;
+}
+
+function loneBegin(code: Tok[]): boolean {
+  const words = code.filter((tok) => tok.kind !== "directive" && tok.text !== ":");
+  return words.length === 1 && words[0]?.text.toLowerCase() === "begin";
+}
+
 function pascalStyle(code: Tok[]): PascalStyle {
   const closed: PascalStyle = {
     open: false, colon: "keep", opener: "none", closer: "end",
@@ -878,12 +1099,13 @@ function pascalStyle(code: Tok[]): PascalStyle {
   const words = pascalWords(code);
   const prev = words[words.length - 1] ?? "";
   const has = (word: string) => words.includes(word);
+  const bare = (word: string) => bareWord(code, word);
   // `object abstract` / `class sealed` — the modifier is not the type keyword.
   const typeTail = new Set(["abstract", "sealed"]);
   let typeAt = words.length - 1;
   while (typeAt > 0 && typeTail.has(words[typeAt] ?? "")) typeAt--;
   const typeWord = words[typeAt] ?? "";
-  const routine = ["procedure", "function", "constructor", "destructor", "operator", "program", "library"].find((word) => has(word));
+  const routine = ["procedure", "function", "constructor", "destructor", "operator", "program", "library"].find((word) => bare(word));
   if (routine === "program" || routine === "library") {
     return { open: true, colon: routineColon(code), opener: "begin", closer: "end", delayed: true, dot: true, asm: false, keepOpen: false };
   }
@@ -902,7 +1124,7 @@ function pascalStyle(code: Tok[]): PascalStyle {
   if (prev === "of" && has("case")) {
     return { open: true, colon: "drop", opener: "none", closer: "end", delayed: false, dot: false, asm: false, keepOpen: false };
   }
-  if (typeWord === "record" || typeWord === "object" || typeWord === "dispinterface" || typeWord === "objcclass" || typeWord === "objccategory" || typeWord === "objcprotocol" || (has("helper") && has("for"))) {
+  if (typeWord === "record" || typeWord === "object" || typeWord === "dispinterface" || typeWord === "objcclass" || typeWord === "objccategory" || typeWord === "objcprotocol" || words.some((word, i) => word === "helper" && words[i + 1] === "for")) {
     return { open: true, colon: "drop", opener: "none", closer: "end", delayed: false, dot: false, asm: false, keepOpen: false };
   }
   const objc = has("objcclass") || has("objccategory") || has("objcprotocol");
@@ -910,7 +1132,7 @@ function pascalStyle(code: Tok[]): PascalStyle {
     !["then", "do", "else", "otherwise"].includes(prev) &&
     (typeWord === "class" || typeWord === "interface" || prev === ")" || objc) &&
     (has("class") || has("object") || has("interface") || has("dispinterface") || objc) &&
-    !has("procedure") && !has("function") && !has("constructor") && !has("destructor") && !has("operator")
+    !bare("procedure") && !bare("function") && !bare("constructor") && !bare("destructor") && !bare("operator")
   ) {
     return { open: true, colon: "drop", opener: "none", closer: "end", delayed: false, dot: false, asm: false, keepOpen: false };
   }
@@ -982,6 +1204,79 @@ function pascalDeclaration(code: Tok[]): boolean {
   return false;
 }
 
+const USES_CLAUSE = new Set(["uses", "requires", "contains", "exports"]);
+const USES_STOP = new Set([
+  "var", "type", "const", "label", "threadvar", "resourcestring",
+  "begin", "end", "implementation", "interface", "initialization", "finalization",
+  "procedure", "function", "constructor", "destructor", "operator", "property",
+  "program", "unit", "library", "package",
+  "if", "while", "for", "repeat", "try", "case", "with", "asm",
+  "public", "private", "protected", "published", "strict",
+]);
+
+function plainToks(code: Tok[]): Tok[] {
+  return code.filter((tok) => tok.kind !== "directive");
+}
+
+/** A uses-list line: names, commas, `in 'file'`. A call or assignment is a statement. */
+function pascalUsesItem(code: Tok[]): boolean {
+  const words = pascalWords(code);
+  const head = words[0] ?? "";
+  if (!head) return false;
+  if (USES_CLAUSE.has(head)) return words.length === 1;
+  if (USES_STOP.has(head)) return false;
+  const body = plainToks(code);
+  if (body.length === 0) return false;
+  for (const tok of body) {
+    const t = tok.text.toLowerCase();
+    if (t === "," || t === "." || t === "in") continue;
+    if (tok.kind === "ident" || tok.kind === "string" || tok.kind === "number" || tok.kind === "char") continue;
+    return false;
+  }
+  return true;
+}
+
+function startsUsesTail(code: Tok[]): boolean {
+  const first = plainToks(code)[0];
+  if (!first) return false;
+  const t = first.text.toLowerCase();
+  return t === "," || t === "in";
+}
+
+/**
+ * The current line is still the uses clause opened by a bare `uses`.
+ * A comma at the end of the previous item, or a leading comma / `in`, keeps it open.
+ */
+function pascalUsesOpen(lines: LogicalLine[], index: number): boolean {
+  const here = lines[index];
+  if (!here || !pascalUsesItem(codeTokens(here))) return false;
+  const tail = startsUsesTail(codeTokens(here));
+  for (let i = index - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line) continue;
+    const kind = lineKind(line);
+    if (kind === "blank" || kind === "comment" || kind === "directive") continue;
+    if (kind !== "code") return false;
+    const code = codeTokens(line);
+    const words = pascalWords(code);
+    const head = words[0] ?? "";
+    const comma = plainToks(code).at(-1)?.text === ",";
+    if (USES_CLAUSE.has(head) && (words.length === 1 || comma || tail)) return true;
+    if (!pascalUsesItem(code)) return false;
+    if (comma || tail) continue;
+    return false;
+  }
+  return false;
+}
+
+/** A uses item that still has units after it. The semicolon belongs on the last item. */
+function pascalUsesHoldsComma(lines: LogicalLine[], index: number, code: Tok[]): boolean {
+  if (plainToks(code).at(-1)?.text !== ",") return false;
+  const head = pascalWords(code)[0] ?? "";
+  if (USES_CLAUSE.has(head)) return true;
+  return pascalUsesOpen(lines, index);
+}
+
 function pascalEndModifier(line: LogicalLine): string | null {
   const code = codeTokens(line);
   const word = code[0]?.text.toLowerCase() ?? "";
@@ -1016,6 +1311,13 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
   const stack: Frame[] = [];
   let pending: Frame | null = null;
   let state: LayoutState = { ternary: 0, paren: 0, bracket: 0, braces: [], braceParen: [] };
+  const popStack = (): void => {
+    const frame = stack.pop();
+    if (frame?.hidesInit && state.braces.at(-1) === "stmt") {
+      state.braces.pop();
+      state.braceParen.pop();
+    }
+  };
   const ppBrace: number[] = [];
   const deadStack: { if0: boolean; dead: boolean }[] = [];
   const inDead = (): boolean => deadStack.some((frame) => frame.dead);
@@ -1109,11 +1411,12 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     }
     // Only a statement frame. A routine's `end;` has to stay inside the conditional
     // that wraps the whole routine (`function Pick; begin ... end; {$ENDIF}`).
-    // A case-else's semicolon has to stay inside too: after `{$ENDIF}` it is a stray
-    // arm when the else is compiled out (`{$ENDIF}; end`).
+    // A body {$ENDIF} precedes `end` even inside a case, or an undefined {$IFDEF}
+    // skips that end. An {$ENDIF} that wraps a case-else stays after `end` and
+    // must not grow a semicolon (`{$ENDIF};` is an empty arm when compiled out).
     const statement = /^(if|else|otherwise|while|for|with|on|repeat|case|try)$/i.test(frame.name);
     const inCase = stack.at(-1)?.name === "case";
-    const canMove = statement && !inCase && profile.id === "pascal" && frame.closer === "end" && !frame.dot && !frame.skipShell;
+    const canMove = statement && profile.id === "pascal" && frame.closer === "end" && !frame.dot && !frame.skipShell;
     const closes = canMove ? takeTrailingCloses(bucket, frame.headerIndent) : [];
     // The first `bodyCond` endifs close ifdefs opened in this body (`stmt {$IFDEF} more {$ENDIF} end`).
     // Later ones close a conditional wrapped around the statement (`end {$ENDIF}; else`).
@@ -1139,15 +1442,97 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       closeFrame(frame, sourceLine, null, false, true);
       return;
     }
-    closeFrame(frame, sourceLine, null, false, move.length === 0);
+    // This frame is already popped. An {$ENDIF} it emits past its own bodyCond
+    // closes a conditional a parent counted. Drop that count or the parent
+    // keeps the next {$ENDIF} in front of its end.
+    noteAncestorBodyCond(move);
+    const outer = trailingEndifIsOuter(frame, move);
+    closeFrame(frame, sourceLine, null, false, move.length === 0 || outer);
     if (move.length === 0) return;
     for (const line of move) emitLogical(line, "");
+    if (outer) return;
     const last = out.at(-1);
-    if (last) last.segments.push({ text: ";", inserted: true });
+    if (!inCase && last) last.segments.push({ text: ";", inserted: true });
+  }
+
+  /** The nearest still-open parent body that counted this {$ENDIF} no longer has it. */
+  function noteAncestorBodyCond(lines: LogicalLine[]): void {
+    for (const line of lines) {
+      if (!line || lineKind(line) !== "directive") continue;
+      if (condKind(line.tokens.map((tok) => tok.text).join("")) !== "close") continue;
+      const col = line.tokens[0]?.col ?? 1;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const ancestor = stack[i];
+        if (!ancestor || col < ancestor.bodyIndent || ancestor.bodyCond <= 0) continue;
+        ancestor.bodyCond--;
+        break;
+      }
+    }
+  }
+
+  /** Depth of conditionals already open at the routine that contains this statement. The frame has been popped. */
+  function routineCondFloor(): number {
+    const statement = /^(if|else|otherwise|while|for|with|on|repeat|case|try)$/i;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const parent = stack[i];
+      if (!parent || statement.test(parent.name)) continue;
+      let depth = 0;
+      for (const line of logical) {
+        if (!line || line.no >= parent.line) break;
+        if (lineKind(line) !== "directive") continue;
+        const role = condKind(line.tokens.map((tok) => tok.text).join(""));
+        if (role === "open") depth++;
+        else if (role === "close" && depth > 0) depth--;
+      }
+      return depth;
+    }
+    return 0;
+  }
+
+  /** A trailing {$ENDIF} for a conditional opened before the enclosing routine keeps the semicolon on `end`. */
+  function trailingEndifIsOuter(_frame: Frame, move: LogicalLine[]): boolean {
+    const first = move[0];
+    if (!first) return false;
+    const floor = routineCondFloor();
+    let depth = 0;
+    for (const line of logical) {
+      if (!line || line.no >= first.no) break;
+      if (lineKind(line) !== "directive") continue;
+      const role = condKind(line.tokens.map((tok) => tok.text).join(""));
+      if (role === "open") depth++;
+      else if (role === "close" && depth > 0) depth--;
+    }
+    let outer = false;
+    for (const line of move) {
+      if (!line || lineKind(line) !== "directive") continue;
+      if (condKind(line.tokens.map((tok) => tok.text).join("")) !== "close") continue;
+      if (depth <= floor) outer = true;
+      if (depth > 0) depth--;
+    }
+    return outer;
   }
 
   function emitLogical(line: LogicalLine, terminator: string): void {
     out.push(...explode(renderLine(line, "keep", terminator), line.no));
+  }
+
+  /** A code line can close an ifdef opened on the line before (`{$IFDEF} X` / `Name , {$ENDIF} Y`). */
+  function noteInlineCond(line: LogicalLine): void {
+    if (profile.id !== "pascal" || lineKind(line) !== "code") return;
+    const top = stack.at(-1);
+    if (!top || indentOf(line) < top.bodyIndent) return;
+    for (const tok of line.tokens) {
+      if (tok.kind !== "directive") continue;
+      const role = condKind(tok.text);
+      // `{$IFDEF}` on its own line is already counted. An `{$ENDIF}` at the end of
+      // the next declaration closes it. An inline `{$IFDEF}` belongs to that
+      // declaration, so it must not also raise the routine's depth.
+      if (top.delayedBegin && !top.bodyStarted && role === "close") {
+        top.condDepth = Math.max(0, top.condDepth - 1);
+      }
+      if (role === "open") top.bodyCond++;
+      else if (role === "close") top.bodyCond = Math.max(0, top.bodyCond - 1);
+    }
   }
 
   function flushHeld(): void {
@@ -1314,8 +1699,10 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     return false;
   }
 
-  /** The colon body starts on a conditional boundary, so `begin` has to follow that boundary. */
+  /** The colon body starts on a conditional boundary, so `begin` has to follow that boundary.
+   *  An indented `{$endif}` is already inside the body (`then begin` / `{$endif}` / statement). */
   function branchEndsBeforeBody(index: number): boolean {
+    const header = indentOf(logical[index]!);
     for (let i = index + 1; i < logical.length; i++) {
       const cand = logical[i];
       if (!cand) continue;
@@ -1323,9 +1710,73 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       if (kind === "blank" || kind === "comment") continue;
       if (kind !== "directive") return false;
       const role = condKind(cand.tokens.map((tok) => tok.text).join(""));
+      // An indented {$endif} is inside the body (`then begin` / {$endif} / statement),
+      // unless the next code line is the shared `begin` that follows {$endif}.
+      // An indented {$else} still splits two headers that share that begin.
+      if (indentOf(cand) > header && role === "close") {
+        let statementAt = -1;
+        for (let j = i + 1; j < logical.length; j++) {
+          const next = logical[j];
+          if (!next) continue;
+          const nextKind = lineKind(next);
+          if (nextKind === "blank" || nextKind === "comment" || nextKind === "directive") continue;
+          if (foldText(codeTokens(next)[0]) === "begin") return true;
+          statementAt = j;
+          break;
+        }
+        if (statementAt < 0) return false;
+        // The statement after {$endif} is shared with the arm that is off.
+        // Keep begin/end only when a later conditional still wraps that end.
+        for (let j = statementAt + 1; j < logical.length; j++) {
+          const next = logical[j];
+          if (!next) continue;
+          const nextKind = lineKind(next);
+          if (nextKind === "blank" || nextKind === "comment") continue;
+          if (indentOf(next) <= header) break;
+          if (nextKind === "directive" && condKind(next.tokens.map((tok) => tok.text).join("")) === "open") return false;
+        }
+        return true;
+      }
+      if (indentOf(cand) > header) {
+        // An indented {$ifdef} wraps this header's own statement. Keep scanning.
+        // An indented {$else} still splits two headers that share the begin.
+        if (role === "open") continue;
+        return role !== "close";
+      }
       return role === "close" || role === "mid";
     }
     return false;
+  }
+
+  function directiveIsInclude(text: string): boolean {
+    const body = text.trim().toLowerCase();
+    if (!body.startsWith("{$")) return false;
+    const rest = body.slice(2).trimStart();
+    if (rest.startsWith("include") && (rest.length === 7 || !/[a-z0-9_]/i.test(rest[7] ?? ""))) return true;
+    if (rest.startsWith("i") && (rest.length === 1 || !/[a-z0-9_]/i.test(rest[1] ?? ""))) {
+      const after = rest.slice(1).trimStart();
+      return after.length === 0 || (after[0] !== "+" && after[0] !== "-");
+    }
+    return false;
+  }
+
+  /** `{$I file}` is the whole body. The include supplies the statements, so the shell stays. */
+  function includeOnlyBody(index: number, headerIndent: number): boolean {
+    let saw = false;
+    for (let i = index + 1; i < logical.length; i++) {
+      const cand = logical[i];
+      if (!cand) continue;
+      const kind = lineKind(cand);
+      if (kind === "blank" || kind === "comment") continue;
+      if (kind === "code") {
+        if (indentOf(cand) <= headerIndent) break;
+        return false;
+      }
+      if (kind === "directive" && indentOf(cand) > headerIndent && directiveIsInclude(cand.tokens.map((tok) => tok.text).join(""))) {
+        saw = true;
+      }
+    }
+    return saw;
   }
 
   /** An offside body after that boundary is one statement, so it must not grow its own begin/end. */
@@ -1428,7 +1879,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
           flushHeld();
           held.push(...outer);
           closeFrame(top, line.no, null);
-          stack.pop();
+          popStack();
         }
         if (pending && col <= pending.headerIndent) {
           closeFrame(pending, line.no, null);
@@ -1495,6 +1946,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     let lastClosedHeader = -1;
     let absorbed = false;
     let absorbedHang = false;
+    let noElseGlue = false;
     const bitfield = codeTokens(line).at(-1)?.text === ":" && /^\d/.test((nextCode(index) ? codeTokens(nextCode(index)!)[0]?.text : "") ?? "");
     if (!suppressed) {
       const indent = indentOf(line);
@@ -1503,14 +1955,25 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         indent <= pending.headerIndent &&
         !(pending.wantsTail && indent === pending.headerIndent && isDeclaratorTail(line))
       ) {
-        const endMod = profile.id === "pascal" && indent === pending.headerIndent ? pascalEndModifier(line) : null;
-        const headNow = profile.id === "pascal" ? foldText(codeTokens(line)[0]) : (codeTokens(line)[0]?.text ?? "");
-        const attachesNow = headNow === "else" || headNow === "otherwise" || headNow === "catch";
-        closeEmptyPending(pending, line.no, endMod, attachesNow);
-        if (endMod) absorbed = true;
-        lastClosedHeader = pending.headerIndent;
-        closed++;
-        pending = null;
+        if (profile.id === "pascal" && pending.keepOpen && indent === pending.headerIndent && pascalTrySection(line)) {
+          // `try:` then `except:` is an empty protected block. Keep the try open.
+          stack.push({ ...pending, bodyIndent: pending.headerIndent + 4 });
+          pending = null;
+        } else {
+          const endMod = profile.id === "pascal" && indent === pending.headerIndent ? pascalEndModifier(line) : null;
+          const headNow = profile.id === "pascal" ? foldText(codeTokens(line)[0]) : (codeTokens(line)[0]?.text ?? "");
+          const onHandler = pending.name.toLowerCase() === "on";
+          const elseWord = headNow === "else" || headNow === "otherwise";
+          const attachesNow = (elseWord || headNow === "catch") && !onHandler;
+          closeEmptyPending(pending, line.no, endMod, attachesNow);
+          if (endMod) absorbed = true;
+          if (onHandler && elseWord && indent === pending.headerIndent) noElseGlue = true;
+          else {
+            lastClosedHeader = pending.headerIndent;
+            closed++;
+          }
+          pending = null;
+        }
       }
       while (stack.length > 0) {
         const top = stack[stack.length - 1];
@@ -1544,7 +2007,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
           if (word?.kind === "keyword") top.valueSemi = true;
           else top.commaChild = true;
         }
-        stack.pop();
+        popStack();
         lastClosedHeader = top.headerIndent;
         const lineCode = codeTokens(line);
         const declTail = top.wantsTail && isDeclaratorTail(line);
@@ -1567,8 +2030,11 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
           if (openDecl) absorbedHang = true;
         } else {
           const word = profile.id === "pascal" ? foldText(lineCode[0]) : (lineCode[0]?.text ?? "");
-          const attaches = word === "else" || word === "otherwise" || word === "catch";
+          const onHandler = top.name.toLowerCase() === "on";
+          const elseWord = word === "else" || word === "otherwise";
+          const attaches = (elseWord || word === "catch") && !onHandler;
           closeStatement(top, line.no, held, attaches);
+          if (onHandler && elseWord && indent === top.headerIndent) noElseGlue = true;
         }
         closed++;
       }
@@ -1599,10 +2065,15 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
           notes.push({ line: pending.line, message: `${pending.name} has no indented body.` });
         } else {
           const pendingHead = profile.id === "pascal" ? foldText(codeTokens(line)[0]) : (codeTokens(line)[0]?.text ?? "");
-          const attaches = pendingHead === "else" || pendingHead === "otherwise" || pendingHead === "catch";
+          const onHandler = pending.name.toLowerCase() === "on";
+          const elseWord = pendingHead === "else" || pendingHead === "otherwise";
+          const attaches = (elseWord || pendingHead === "catch") && !onHandler;
           closeStatement(pending, line.no, held, attaches);
-          lastClosedHeader = pending.headerIndent;
-          if (closed === 0 && (pendingHead === "else" || pendingHead === "otherwise" || pendingHead === "catch")) closed = 1;
+          if (onHandler && elseWord && indent === pending.headerIndent) noElseGlue = true;
+          else {
+            lastClosedHeader = pending.headerIndent;
+            if (closed === 0 && attaches) closed = 1;
+          }
           notes.push({ line: pending.line, message: `${pending.name} has no indented body.` });
           events.push({ line: line.no, message: `Closed empty ${pending.name}` });
         }
@@ -1633,24 +2104,27 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       attaches &&
       !directiveBetween &&
       held.every((line) => lineKind(line) !== "code") &&
+      !noElseGlue &&
       !(profile.id === "zig" && stack.at(-1)?.kind === "switch" && headWord === "else") &&
       !(profile.id === "kotlin" && code.some((t) => t.text === "->"));
     let prefix: OutSegment[] | null = null;
-    if (
-      !glue &&
-      directiveBetween &&
-      attaches &&
-      glueWord &&
-      /^\s*end;$/.test(textOf(out[out.length - 1] ?? { segments: [] }))
-    ) {
-      const braceLine = out.pop();
-      if (braceLine) {
-        out.push({
-          segments: [{ text: textOf(braceLine).replace(/end;$/, "end"), inserted: true }],
-          sourceLine: braceLine.sourceLine,
-        });
+    if (!noElseGlue && attaches && glueWord && out.length > 0) {
+      let at = out.length;
+      let skipped = 0;
+      while (at > 0 && /^\s*(\{\$|#)/.test(textOf(out[at - 1]!))) {
+        skipped++;
+        at--;
       }
-      flushHeld();
+      const stmt = at > 0 ? out[at - 1] : undefined;
+      // A directive between the then-statement and `else` is not a statement.
+      // Body-indent directives are already flushed, so the semicolon sits above them.
+      if ((directiveBetween || skipped > 0) && stmt && /;\s*$/.test(textOf(stmt))) {
+        out.splice(at - 1, 1, {
+          segments: [{ text: textOf(stmt).replace(/;\s*$/, ""), inserted: true }],
+          sourceLine: stmt.sourceLine,
+        });
+        if (directiveBetween) flushHeld();
+      }
     }
     if (inDead()) {
       flushHeld();
@@ -1668,6 +2142,13 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       } else if (/^\s*end;$/.test(glued) && braceLine) {
         out.pop();
         prefix = [{ text: glued.replace(/end;$/, "end "), inserted: true }];
+      } else if (profile.id === "pascal" && braceLine && /;\s*$/.test(glued)) {
+        // A dropped then-shell leaves the statement's semicolon in front of else.
+        out.pop();
+        out.push({
+          segments: [{ text: glued.replace(/;\s*$/, ""), inserted: true }],
+          sourceLine: braceLine.sourceLine,
+        });
       }
     }
 
@@ -1676,7 +2157,10 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       !!frameNow?.delayedBegin &&
       !frameNow.bodyStarted &&
       indentOf(line) > frameNow.headerIndent &&
-      !pascalDeclaration(code);
+      !suppressed &&
+      !pascalDeclaration(code) &&
+      !pascalUsesOpen(logical, index) &&
+      !labelContinuation(logical, index, code);
     if (openingBody && frameNow) {
       const bodyTrivia: LogicalLine[] = [];
       const headerTrivia: LogicalLine[] = [];
@@ -1744,7 +2228,9 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       held.length = 0;
       held.push(...headerTrivia);
       flushHeld();
-      if (depth > 0 || around > 0) {
+      // asm under {$ifdef} is not the whole body when {$else} is a statement.
+      const assemblerBody = frameNow.assembler && openingWords.length === 1 && openingWords[0] === "asm";
+      if (depth > 0 || (around > 0 && branchArmsShelled(logical, index, around)) || assemblerBody) {
         frameNow.skipShell = true;
         events.push({ line: line.no, message: `Left begin/end to the conditional branches of ${frameNow.name}` });
       } else {
@@ -1828,6 +2314,18 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         keepOpen: false,
       };
     }
+    if (
+      style?.open &&
+      !style.delayed &&
+      style.opener === "none" &&
+      style.closer === "end" &&
+      !style.asm &&
+      !style.keepOpen &&
+      loneBegin(styleSource) &&
+      beginClosesUnit(logical, index, indentOf(line), stack.length > 0 || pending !== null)
+    ) {
+      style = { ...style, dot: true };
+    }
     let opens = next.opens;
     let colon: "keep" | "brace" | "drop" | "semi" | "begin" | "arm" | "zlabel" = opens ? "brace" : "keep";
     if (profile.id === "zig" && opens && zigKeepsColon(code)) {
@@ -1846,9 +2344,13 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     ) {
       // `else` / `{$endif}` / statement shares one statement with the branch that is off.
       // begin/end around it would leave the end inside the other arm.
-      style = singleStatementBody(index, statementStartIndent(index, line))
-        ? { ...style, colon: "drop", delayed: false, opener: "none", closer: "none" }
-        : { ...style, colon: "drop", delayed: true };
+      const at = statementStartIndent(index, line);
+      const single = singleStatementBody(index, at);
+      if (single && !includeOnlyBody(index, at)) {
+        style = { ...style, colon: "drop", delayed: false, opener: "none", closer: "none" };
+      } else if (!single) {
+        style = { ...style, colon: "drop", delayed: true };
+      }
     }
     if (style?.open) {
       opens = true;
@@ -1881,7 +2383,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     const whileDone = effParen === 0 && next.bracket === 0 && (code.at(-1)?.text === ":" || !lineHanging);
     if (doWhile && code.at(-1)?.text !== ";" && !cont && whileDone) term = ";";
     const splitHead = headText === "if" || headText === "while" || headText === "for" || headText === "switch";
-    if (splitHead && !doWhile && code.at(-1)?.text === ")" && directiveBeforeNext(index, ahead)) term = "";
+    if (splitHead && !doWhile && code.at(-1)?.text === ")" && !pascalCueHasStatement(code) && directiveBeforeNext(index, ahead)) term = "";
     if (term === "," && aheadCode[0]?.text === ",") term = "";
     if (term === ";" && aheadCode.length === 1 && aheadCode[0]?.text === ";") term = "";
     if (
@@ -1922,6 +2424,9 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         break;
       }
       if (tail?.text === ";") term = "";
+      if (line.tokens.some((tok) => tok.kind === "comment" && tok.text.replace(/\s+/g, "") === "{offside:open}")) term = "";
+      if (term === ";" && pascalUsesHoldsComma(logical, index, code)) term = "";
+      if (term === ";" && pascalIfdefExprContinues(logical, index, code)) term = "";
     }
 
     const zigMulti =
@@ -1932,6 +2437,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       code[0].text.startsWith("\\\\");
     const rendered = renderLine(line, colon, zigMulti ? "" : term, prefix !== null);
     out.push(...explode(prefix ? [...prefix, ...rendered] : rendered, line.no));
+    noteInlineCond(line);
     if (zigMulti) {
       const pad = " ".repeat(Math.max(0, statementStartIndent(index, line) - 1));
       out.push({ segments: [{ text: `${pad};`, inserted: true }], sourceLine: line.no });
@@ -1982,7 +2488,10 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         headerIndent: statementStartIndent(index, line),
         bodyIndent: indentOf(line),
         semiOnClose: semiOnClose(tokens, profile),
-        valueSemi: (profile.id === "zig" && (zigValueSemi(code) || inherited)) || (profile.id === "kotlin" && kotlinValueSemi(code)),
+        valueSemi:
+          (profile.id === "zig" && (zigValueSemi(code) || inherited)) ||
+          (profile.id === "kotlin" && kotlinValueSemi(code)) ||
+          (profile.id === "java" && code.at(-1)?.text === ":" && code.at(-2)?.text === ")" && code.some((t) => t.text === "=")),
         commaChild: profile.id === "zig" && stack.at(-1)?.kind === "switch",
         kotlinEnumConst: profile.id === "kotlin" && stack.at(-1)?.kind === "enum" && code[0]?.kind !== "keyword",
         name: openedName,
@@ -2000,7 +2509,20 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         condDepth: 0,
         bodyCond: 0,
         skipShell: false,
+        assembler: pwords.includes("assembler"),
+        hidesInit: false,
       };
+      if (
+        profile.id === "javascript" &&
+        next.braces.at(-1) === "init" &&
+        code.at(-1)?.text === ":" &&
+        code.at(-2)?.text === ")"
+      ) {
+        next.braces.push("stmt");
+        next.braceParen.push(next.paren);
+        pending.hidesInit = true;
+        pending.commaChild = true;
+      }
       events.push({
         line: line.no,
         message: pending.semiOnClose || pending.valueSemi ? `Opened ${pending.name}, will close with };` : `Opened ${pending.name}`,
@@ -2056,7 +2578,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     held.push(...inner);
     flushClosing(frame);
     held.push(...outer);
-    stack.pop();
+    popStack();
     closeStatement(frame, logical[logical.length - 1]?.no ?? 1, held, false);
   }
   flushHeld();

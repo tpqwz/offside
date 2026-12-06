@@ -1,0 +1,82 @@
+{$mode objfpc}{$H+}
+
+program Probe:
+
+    uses SysUtils, Boxes
+
+    type
+        TPoint = record:
+            X: Integer
+            Y: Integer
+
+    function Sign(N: Integer): Integer:
+        if N < 0 then:
+            Sign := -1
+        else:
+            Sign := 1
+
+    procedure UseTry:
+        var
+            N: Integer
+        try:
+            try:
+                N := 1
+            except:
+                on E: Exception do:
+                    N := 2
+        finally:
+            if N = 0 then:
+                N := 3
+        if N <> 1 then:
+            Halt(1)
+
+    procedure Touch(var Q: TPoint):
+        with Q do:
+            X := X + 0
+
+    procedure UseAsm:
+        asm:
+            nop
+
+    function Pick: Integer:
+        {$IFDEF CPUX86_64}
+        Pick := 1
+        {$ELSE}
+        Pick := 1
+        {$ENDIF}
+
+    var
+        P: TPoint
+        Box: TBox
+        I: Integer
+        N: Integer
+
+    Box := TBox.Create
+    Box.Bump
+    Box.Value := Box.Value + 1
+    if Box.N <> 2 then:
+        Halt(1)
+    Box.Free
+    P.X := 3
+    P.Y := Sign(-P.X)
+    for I := 1 to 2 do:
+        N := I
+    N := 0
+    repeat:
+        N := N + 1
+    until N = 2
+    case N of:
+        1:
+            Halt(1)
+        2:
+            N := Pick
+        else:
+            Halt(1)
+    while N > 0 do:
+        N := N - 1
+    UseTry
+    Touch(P)
+    UseAsm
+    if P.Y <> -1 then:
+        Halt(1)
+    WriteLn('ok')

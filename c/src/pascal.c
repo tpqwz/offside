@@ -38,6 +38,8 @@ typedef struct PascalBack {
   size_t i;
   size_t mark;
   size_t trivia;
+  int cue_depth;
+  int bare_else_at;
 } PascalBack;
 
 typedef enum DirKind {
@@ -83,6 +85,11 @@ static const char *const NO_BODY[] = { "forward", "external", "abstract", NULL }
 static const char *const HARD_STOP[] = {
   "end", "until", "except", "finally", "else", "otherwise", NULL
 };
+static const char *const CUE_COMPOUND[] = {
+  "begin", "if", "for", "while", "repeat", "try", "case", "with", "asm",
+  "else", "otherwise", "end", "until", "except", "finally",
+  "var", "type", "const", "label", "threadvar", "resourcestring", NULL
+};
 static const char *const STOP_END[] = { "end", NULL };
 static const char *const STOP_UNTIL[] = { "until", NULL };
 static const char *const STOP_NONE[] = { NULL };
@@ -90,7 +97,7 @@ static const char *const EXPR_WORDS[] = {
   "or", "and", "xor", "div", "mod", "shl", "shr", "not", "in", "is", "as", "to", "downto", NULL
 };
 static const char *const ASSIGN_SYMS[] = {
-  ":=", "=", "<", ">", "<=", ">=", "<>", "+", "-", "*", "/", ".", "^", ",", "(", "[", NULL
+  ":=", "=", "<", ">", "<=", ">=", "<>", "><", "+", "-", "*", "/", ".", "^", ",", "(", "[", NULL
 };
 static const char *const DECL_SYMS[] = { "^", "(", "[", "+", "-", "@", NULL };
 static const char *const DECL_WORDS[] = {
@@ -120,12 +127,13 @@ static void pb_pull(PascalBack *pb);
 static void pb_flush_trivia(PascalBack *pb, int indent);
 static void pb_flush_pending(PascalBack *pb, int indent);
 static void pb_line(PascalBack *pb, int indent, const char *text);
-static void pb_inline_directives(PascalBack *pb, size_t from_pos, size_t to_pos, StrVec *out);
+static void pb_inline_directives(PascalBack *pb, size_t from_pos, size_t to_pos, StrVec *out, StrVec *comments);
 static const char *pb_flat(PascalBack *pb, size_t from, size_t to, bool trail);
 static int pb_conditional_depth(const PascalBack *pb, size_t from_pos, size_t to_pos);
 static bool pb_endif_before_semi(const PascalBack *pb, size_t from, size_t semi_index);
 static bool pb_same_decl_arm(const PascalBack *pb, size_t from, size_t semi_index);
 static bool pb_statement_boundary(PascalBack *pb, size_t from, size_t index);
+static bool pb_section_closed(const PascalBack *pb, size_t section_end);
 static void pb_park_boundary(PascalBack *pb, size_t index);
 static const char *pb_take_until(PascalBack *pb, const char *const *stops);
 static const char *pb_take_semi(PascalBack *pb);
@@ -142,7 +150,10 @@ static void pb_parse_repeat(PascalBack *pb, int indent, bool bodies);
 static void pb_parse_try(PascalBack *pb, int indent, bool bodies);
 static void pb_parse_case(PascalBack *pb, int indent, bool bodies);
 static void pb_parse_headed(PascalBack *pb, int indent, bool bodies);
+static bool pb_gap_trivia(const PascalBack *pb, size_t from_pos, size_t to_pos);
+static bool pb_simple_cue(const PascalBack *pb, size_t cue_end);
 static void pb_parse_cue_body(PascalBack *pb, int indent, bool bodies, size_t cue_end);
+static void pb_note_bare_else(PascalBack *pb);
 static void pb_unwrap_arm(PascalBack *pb, int indent, bool bodies, bool empty_as_semi);
 static void pb_prefix_else(PascalBack *pb, int indent);
 static bool pb_spread_init(PascalBack *pb, int indent, const char *text);
@@ -402,12 +413,14 @@ static const char *trim_copy(Arena *arena, const char *s, size_t n) {
   return arena_copy(arena, t, tn);
 }
 
+/* Collapse whitespace outside quotes. `'  '` is a string; `' '` is a char. */
 static const char *collapse_ws_trim(Arena *arena, const char *s) {
   Buf buf;
   size_t i;
   size_t n;
   bool in_ws = false;
   bool any = false;
+  char quote = 0;
   char *out;
   if (s == NULL) {
     s = "";
@@ -415,7 +428,29 @@ static const char *collapse_ws_trim(Arena *arena, const char *s) {
   n = strlen(s);
   buf_init(&buf);
   for (i = 0; i < n; i++) {
-    if (rt_is_space(s[i])) {
+    char ch = s[i];
+    if (quote != 0) {
+      buf_putc(&buf, ch);
+      if (ch == quote) {
+        if (quote == '\'' && i + 1u < n && s[i + 1u] == '\'') {
+          buf_putc(&buf, s[++i]);
+        } else {
+          quote = 0;
+        }
+      }
+      continue;
+    }
+    if (ch == '\'' || ch == '"') {
+      if (any && in_ws) {
+        buf_putc(&buf, ' ');
+      }
+      in_ws = false;
+      any = true;
+      quote = ch;
+      buf_putc(&buf, ch);
+      continue;
+    }
+    if (rt_is_space(ch)) {
       in_ws = true;
       continue;
     }
@@ -424,7 +459,7 @@ static const char *collapse_ws_trim(Arena *arena, const char *s) {
     }
     in_ws = false;
     any = true;
-    buf_putc(&buf, s[i]);
+    buf_putc(&buf, ch);
   }
   out = buf_arena(&buf, arena);
   buf_free(&buf);
@@ -890,7 +925,7 @@ static void pb_line(PascalBack *pb, int indent, const char *text) {
   pb->pending_epoch++;
 }
 
-static void pb_inline_directives(PascalBack *pb, size_t from_pos, size_t to_pos, StrVec *out) {
+static void pb_inline_directives(PascalBack *pb, size_t from_pos, size_t to_pos, StrVec *out, StrVec *comments) {
   pb_pull_until(pb, from_pos);
   while (pb->trivia < pb->ntokens) {
     const Tok *item = &pb->tokens[pb->trivia];
@@ -905,7 +940,12 @@ static void pb_inline_directives(PascalBack *pb, size_t from_pos, size_t to_pos,
     if (item->kind == TOK_DIRECTIVE) {
       strvec_push(pb->arena, out, trim_copy(pb->arena, item->text, item->len));
     } else if (item->kind == TOK_COMMENT) {
-      strvec_push(pb->arena, &pb->trivia_lines, trim_copy(pb->arena, item->text, item->len));
+      const char *trimmed = trim_copy(pb->arena, item->text, item->len);
+      if (comments != NULL) {
+        strvec_push(pb->arena, comments, trimmed);
+      } else {
+        strvec_push(pb->arena, &pb->trivia_lines, trimmed);
+      }
     }
   }
   if (to_pos > pb->mark) {
@@ -928,7 +968,7 @@ static const char *pb_flat(PascalBack *pb, size_t from, size_t to, bool trail) {
     const Tok *tok = &pb->code[k];
     if (k > from) {
       const Tok *prev = &pb->code[k - 1u];
-      pb_inline_directives(pb, prev->end, tok->start, &parts);
+      pb_inline_directives(pb, prev->end, tok->start, &parts, NULL);
     }
     strvec_push(pb->arena, &parts, tok->text == NULL ? "" : tok->text);
   }
@@ -938,7 +978,7 @@ static const char *pb_flat(PascalBack *pb, size_t from, size_t to, bool trail) {
   }
   last = &pb->code[last_index - 1u];
   if (trail) {
-    pb_inline_directives(pb, last->end, end_pos, &parts);
+    pb_inline_directives(pb, last->end, end_pos, &parts, NULL);
   }
   return join_pascal(pb->arena, &parts);
 }
@@ -978,6 +1018,24 @@ static bool pb_endif_between(const PascalBack *pb, size_t from_pos, size_t to_po
       break;
     }
     if (tok_dir_kind(item) == DK_CLOSE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* `else` / `{$ELSE}` / `if` is the other branch, not `else if`. */
+static bool pb_mid_between(const PascalBack *pb, size_t from_pos, size_t to_pos) {
+  size_t i;
+  for (i = 0; i < pb->ntokens; i++) {
+    const Tok *item = &pb->tokens[i];
+    if (item->start < from_pos) {
+      continue;
+    }
+    if (item->start >= to_pos) {
+      break;
+    }
+    if (tok_dir_kind(item) == DK_MID) {
       return true;
     }
   }
@@ -1478,6 +1536,55 @@ static bool pb_endif_before_semi(const PascalBack *pb, size_t from, size_t semi_
   return false;
 }
 
+/* {$INCLUDE} and {$I file}. {$I+} and {$I-} are I/O switches, and {$IF} is not {$I}. */
+static bool dir_is_include(const char *text, size_t n) {
+  const char *s;
+  size_t sn;
+  size_t i;
+  rt_trim(text, n, &s, &sn);
+  if (sn < 2u || s[0] != '{' || s[1] != '$') {
+    return false;
+  }
+  i = 2u;
+  while (i < sn && rt_is_space(s[i])) {
+    i++;
+  }
+  if (dir_keyword(s, sn, i, "include")) {
+    return true;
+  }
+  if (!dir_keyword(s, sn, i, "i")) {
+    return false;
+  }
+  i += 1u;
+  while (i < sn && rt_is_space(s[i])) {
+    i++;
+  }
+  return i >= sn || (s[i] != '+' && s[i] != '-');
+}
+
+/* The gap is only include directives, so they belong to the expression. */
+static bool pb_include_only_gap(const PascalBack *pb, size_t from_pos, size_t to_pos) {
+  bool saw = false;
+  size_t i;
+  for (i = 0; i < pb->ntokens; i++) {
+    const Tok *item = &pb->tokens[i];
+    if (item->start < from_pos) {
+      continue;
+    }
+    if (item->start >= to_pos) {
+      break;
+    }
+    if (item->kind != TOK_DIRECTIVE) {
+      continue;
+    }
+    if (item->text == NULL || !dir_is_include(item->text, item->len)) {
+      return false;
+    }
+    saw = true;
+  }
+  return saw;
+}
+
 static void pb_park_boundary(PascalBack *pb, size_t index) {
   const Tok *tok = pb_code_at(pb, index);
   const Tok *prev;
@@ -1540,8 +1647,13 @@ static const char *pb_take_until(PascalBack *pb, const char *const *stops) {
       pb->i++;
       return text;
     } else if (pb->i > from && paren == 0 && bracket == 0 && is_one_of(word, stops)) {
-      const char *text = pb_flat(pb, from, pb->i, false);
-      pb_park_boundary(pb, pb->i);
+      const Tok *prev = pb_code_at(pb, pb->i - 1u);
+      bool keep = prev != NULL && pb_include_only_gap(pb, prev->end, tok->start);
+      const char *text = pb_flat(pb, from, pb->i, keep);
+      /* {$IFDEF} before else stays outside. {$I %FPCVERSION%} is the expression. */
+      if (!keep) {
+        pb_park_boundary(pb, pb->i);
+      }
       return text;
     }
     pb->i++;
@@ -1551,6 +1663,152 @@ static const char *pb_take_until(PascalBack *pb, const char *const *stops) {
 
 static const char *pb_take_semi(PascalBack *pb) {
   return pb_take_until(pb, HARD_STOP);
+}
+
+static size_t pb_clause_end(PascalBack *pb) {
+  size_t from = pb->i;
+  size_t i = from;
+  int paren = 0;
+  int bracket = 0;
+  while (i < pb->ncode) {
+    const Tok *tok = pb_code_at(pb, i);
+    const char *word;
+    if (tok == NULL) {
+      break;
+    }
+    word = pb_word_at(pb, i);
+    if (tok_text_is(tok, "(")) {
+      paren++;
+    } else if (tok_text_is(tok, ")") && paren > 0) {
+      paren--;
+    } else if (tok_text_is(tok, "[")) {
+      bracket++;
+    } else if (tok_text_is(tok, "]") && bracket > 0) {
+      bracket--;
+    } else if (paren == 0 && bracket == 0 && tok_text_is(tok, ";") && pb_same_decl_arm(pb, from, i)) {
+      i++;
+      continue;
+    } else if (paren == 0 && bracket == 0 && i > from && pb_statement_boundary(pb, from, i)) {
+      return i;
+    } else if (paren == 0 && bracket == 0 && tok_text_is(tok, ";")) {
+      return i;
+    } else if (i > from && paren == 0 && bracket == 0 && is_one_of(word, HARD_STOP)) {
+      return i;
+    }
+    i++;
+  }
+  return i;
+}
+
+/* A comment between the clause keyword and its semicolon. An outer endif stays on the old path. */
+static bool pb_clause_splits(PascalBack *pb, size_t from, size_t end) {
+  const Tok *kw = pb_code_at(pb, from);
+  const Tok *stop = pb_code_at(pb, end);
+  size_t i;
+  if (kw == NULL || stop == NULL || !tok_text_is(stop, ";")) {
+    return false;
+  }
+  if (pb_same_decl_arm(pb, from, end) || pb_endif_before_semi(pb, from, end)) {
+    return false;
+  }
+  for (i = 0; i < pb->ntokens; i++) {
+    const Tok *item = &pb->tokens[i];
+    if (item->start < kw->end) {
+      continue;
+    }
+    if (item->start >= stop->start) {
+      break;
+    }
+    if (item->kind == TOK_COMMENT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void pb_emit_parts(PascalBack *pb, int indent, StrVec *parts) {
+  const char *text;
+  if (parts->len == 0) {
+    return;
+  }
+  text = join_pascal(pb->arena, parts);
+  parts->len = 0;
+  pb_line(pb, indent, text);
+}
+
+static void pb_write_clause_comment(PascalBack *pb, int indent, StrVec *parts, const Tok *item) {
+  const char *trimmed;
+  pb_emit_parts(pb, indent, parts);
+  trimmed = trim_copy(pb->arena, item->text, item->len);
+  if (trimmed[0] == '\0') {
+    return;
+  }
+  strvec_push(pb->arena, &pb->out, concat2(pb->arena, pad_of(pb, indent), trimmed));
+}
+
+static void pb_drain_clause_gap(PascalBack *pb, size_t until, int indent, StrVec *parts) {
+  while (pb->trivia < pb->ntokens) {
+    const Tok *item = &pb->tokens[pb->trivia];
+    if (item->start >= until) {
+      break;
+    }
+    if (item->start < pb->mark) {
+      pb->trivia++;
+      continue;
+    }
+    pb->trivia++;
+    if (item->end > pb->mark) {
+      pb->mark = item->end;
+    }
+    if (item->kind == TOK_COMMENT) {
+      pb_write_clause_comment(pb, indent, parts, item);
+    } else if (item->kind == TOK_DIRECTIVE) {
+      strvec_push(pb->arena, parts, trim_copy(pb->arena, item->text, item->len));
+    }
+  }
+  if (until > pb->mark) {
+    pb->mark = until;
+  }
+}
+
+/* Code runs stay on one line. A comment between them becomes the next line. */
+static void pb_emit_split(PascalBack *pb, int indent, size_t from, size_t end) {
+  StrVec parts;
+  pb->i = from;
+  strvec_init(&parts);
+  while (pb->i < pb->ncode && pb->i <= end) {
+    const Tok *tok = pb_code_at(pb, pb->i);
+    if (tok == NULL) {
+      break;
+    }
+    pb_drain_clause_gap(pb, tok->start, indent, &parts);
+    if (pb->i == end) {
+      if (tok_text_is(tok, ";")) {
+        if (pb->mark < tok->end) {
+          pb->mark = tok->end;
+        }
+        pb->i++;
+      }
+      break;
+    }
+    strvec_push(pb->arena, &parts, tok->text == NULL ? "" : tok->text);
+    if (pb->mark < tok->end) {
+      pb->mark = tok->end;
+    }
+    pb->i++;
+  }
+  pb_emit_parts(pb, indent, &parts);
+}
+
+/* `uses` then a comment then unit names. The comment stays after the keyword. */
+static void pb_parse_clause(PascalBack *pb, int indent) {
+  size_t from = pb->i;
+  size_t end = pb_clause_end(pb);
+  if (!pb_clause_splits(pb, from, end)) {
+    pb_line(pb, indent, pb_take_semi(pb));
+    return;
+  }
+  pb_emit_split(pb, indent, from, end);
 }
 
 static bool opens_balanced(PascalBack *pb, size_t index, const char *word) {
@@ -1566,11 +1824,60 @@ static bool opens_balanced(PascalBack *pb, size_t index, const char *word) {
   return false;
 }
 
+/* The host declaration had no semicolon. Emit drops this comment and does not insert one. */
+static const char *pb_mark_open(PascalBack *pb, const char *text) {
+  if (text != NULL && text[0] != '\0' && strstr(text, "{offside:open}") != NULL) {
+    return text;
+  }
+  if (text == NULL || text[0] == '\0') {
+    return text == NULL ? "" : text;
+  }
+  return arena_printf(pb->arena, "%s {offside:open}", text);
+}
+
+/* A new section, or `cvar`, ends a declaration that never closed itself.
+   `= type Integer` keeps `type`: that keyword is the value, not the next section. */
+static bool pb_decl_boundary(const PascalBack *pb) {
+  const char *word = pb_word(pb);
+  const Tok *prev;
+  if (str_eq(word, "cvar") || str_eq(word, "const") || str_eq(word, "var") || str_eq(word, "label")
+      || str_eq(word, "threadvar") || str_eq(word, "resourcestring") || str_eq(word, "implementation")
+      || str_eq(word, "initialization") || str_eq(word, "finalization") || str_eq(word, "uses")) {
+    return true;
+  }
+  if (!str_eq(word, "type")) {
+    return false;
+  }
+  prev = pb->i == 0 ? NULL : pb_code_at(pb, pb->i - 1u);
+  if (prev != NULL && (tok_text_is(prev, "=") || tok_text_is(prev, ":"))) {
+    return false;
+  }
+  return true;
+}
+
+/* `A = 1` / `B = 2` and `A: integer` / `B: integer`, with no semicolon between them. */
+static bool pb_next_bare_decl(const PascalBack *pb, bool saw_eq, bool saw_colon) {
+  const Tok *tok = pb_code_at(pb, pb->i);
+  const Tok *next = pb_code_at(pb, pb->i + 1u);
+  if (tok == NULL || next == NULL || tok->kind != TOK_IDENT) {
+    return false;
+  }
+  if (tok_text_is(next, "=") && saw_eq) {
+    return true;
+  }
+  if (tok_text_is(next, ":") && (saw_colon || saw_eq)) {
+    return true;
+  }
+  return false;
+}
+
 static const char *pb_take_balanced(PascalBack *pb) {
   size_t from = pb->i;
   int paren = 0;
   int bracket = 0;
   int ends = 0;
+  bool saw_eq = false;
+  bool saw_colon = false;
   while (pb->i < pb->ncode) {
     const Tok *tok = pb_code_at(pb, pb->i);
     const char *word;
@@ -1589,6 +1896,16 @@ static const char *pb_take_balanced(PascalBack *pb) {
     } else if (paren == 0 && bracket == 0 && ends == 0 && tok_text_is(tok, ";") && pb_same_decl_arm(pb, from, pb->i)) {
       pb->i++;
       continue;
+    } else if (paren == 0 && bracket == 0 && ends == 0 && pb->i > from && pb_statement_boundary(pb, from, pb->i)) {
+      /* {$endif} closed a conditional that was already open. The next
+         declaration is another include section, not this const's class body. */
+      const char *text = pb_flat(pb, from, pb->i, false);
+      pb_park_boundary(pb, pb->i);
+      return pb_mark_open(pb, text);
+    } else if (paren == 0 && bracket == 0 && ends == 0 && pb->i > from && pb_next_bare_decl(pb, saw_eq, saw_colon)) {
+      return pb_mark_open(pb, pb_flat(pb, from, pb->i, false));
+    } else if (paren == 0 && bracket == 0 && ends == 0 && pb->i > from && pb_decl_boundary(pb)) {
+      return pb_mark_open(pb, pb_flat(pb, from, pb->i, false));
     } else if (paren == 0 && bracket == 0 && opens_balanced(pb, pb->i, word)) {
       ends++;
     } else if (paren == 0 && bracket == 0 && str_eq(word, "end") && ends > 0) {
@@ -1598,11 +1915,17 @@ static const char *pb_take_balanced(PascalBack *pb) {
       pb->i++;
       return body;
     } else if (pb->i > from && paren == 0 && bracket == 0 && ends == 0 && is_hard_stop(word)) {
-      return pb_flat(pb, from, pb->i, true);
+      return pb_mark_open(pb, pb_flat(pb, from, pb->i, true));
+    }
+    if (paren == 0 && bracket == 0 && ends == 0 && tok_text_is(tok, "=")) {
+      saw_eq = true;
+    }
+    if (paren == 0 && bracket == 0 && ends == 0 && tok_text_is(tok, ":")) {
+      saw_colon = true;
     }
     pb->i++;
   }
-  return pb_flat(pb, from, pb->i, true);
+  return pb_mark_open(pb, pb_flat(pb, from, pb->i, true));
 }
 
 static size_t pb_find_word(const PascalBack *pb, const char *word) {
@@ -1986,6 +2309,36 @@ static bool pb_body_cond_closes(const PascalBack *pb, size_t cue_end) {
   return pb_body_close_at(pb, cue_end) != SIZE_MAX;
 }
 
+/* Start of the {$ENDIF} that closes a conditional already open at `from`.
+   A case-else wrapped in {$IFDEF} has two statements and then that endif.
+   The endif belongs beside `else`, not in the arm. */
+static size_t pb_wrapping_endif(const PascalBack *pb, size_t from) {
+  int base = pb_conditional_depth(pb, 0, from);
+  int depth;
+  size_t i;
+  if (base <= 0) {
+    return SIZE_MAX;
+  }
+  depth = base;
+  for (i = 0; i < pb->ntokens; i++) {
+    const Tok *item = &pb->tokens[i];
+    DirKind kind;
+    if (item->start < from) {
+      continue;
+    }
+    kind = tok_dir_kind(item);
+    if (kind == DK_OPEN) {
+      depth++;
+    } else if (kind == DK_CLOSE) {
+      if (depth <= base) {
+        return item->start;
+      }
+      depth--;
+    }
+  }
+  return SIZE_MAX;
+}
+
 static void pb_flush_pending_through(PascalBack *pb, size_t cue_end, size_t close_at, int indent) {
   size_t used = 0;
   size_t i;
@@ -2296,11 +2649,14 @@ static void pb_parse_routine(PascalBack *pb, int indent, bool bodies) {
   bool forwarded = false;
   int mods = 0;
   bool semi_emitted = false;
+  StrVec trail_comments;
   int next_col;
   bool sibling;
   bool branched;
   bool has_body;
   const char *shown;
+  size_t ci;
+  strvec_init(&trail_comments);
   while (is_modifier(pb_word(pb))) {
     size_t mod_pos = tok_start_or(pb_code_at(pb, pb->i), 0);
     const Tok *mod_tok;
@@ -2320,7 +2676,7 @@ static void pb_parse_routine(PascalBack *pb, int indent, bool bodies) {
     mod_tok = pb_code_at(pb, pb->i);
     strvec_init(&lead);
     if (mod_tok != NULL) {
-      pb_inline_directives(pb, pb->mark, mod_tok->start, &lead);
+      pb_inline_directives(pb, pb->mark, mod_tok->start, &lead, NULL);
     }
     flag = pb_word(pb);
     text = pb_take_semi(pb);
@@ -2329,7 +2685,7 @@ static void pb_parse_routine(PascalBack *pb, int indent, bool bodies) {
     trail_open = !next_is_mod && trail_tok != NULL && pb_conditional_depth(pb, pb->mark, trail_tok->start) > 0;
     strvec_init(&trail);
     if (trail_tok != NULL && !trail_open) {
-      pb_inline_directives(pb, pb->mark, trail_tok->start, &trail);
+      pb_inline_directives(pb, pb->mark, trail_tok->start, &trail, &trail_comments);
     }
     lead_text = join_space(pb->arena, &lead);
     trail_text = join_space(pb->arena, &trail);
@@ -2362,6 +2718,13 @@ static void pb_parse_routine(PascalBack *pb, int indent, bool bodies) {
     shown = header;
   }
   pb_line(pb, indent, shown);
+  for (ci = 0; ci < trail_comments.len; ci++) {
+    const char *text = trail_comments.items[ci] == NULL ? "" : trail_comments.items[ci];
+    if (text[0] == '\0') {
+      continue;
+    }
+    strvec_push(pb->arena, &pb->out, concat2(pb->arena, pad_of(pb, indent), text));
+  }
   if (!has_body) {
     return;
   }
@@ -2391,10 +2754,111 @@ static void pb_parse_routine(PascalBack *pb, int indent, bool bodies) {
   }
 }
 
+/* A comment or directive in [from, to). to == SIZE_MAX runs through the file. */
+static bool pb_gap_trivia(const PascalBack *pb, size_t from_pos, size_t to_pos) {
+  size_t i;
+  for (i = 0; i < pb->ntokens; i++) {
+    const Tok *item = &pb->tokens[i];
+    if (item->start < from_pos) {
+      continue;
+    }
+    if (to_pos != SIZE_MAX && item->start >= to_pos) {
+      break;
+    }
+    if (item->kind == TOK_COMMENT || item->kind == TOK_DIRECTIVE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* `then release;` is one statement. `then Foo else` stays a block.
+   A directive after the enclosing end stays a block: that end is omitted. */
+static bool pb_simple_cue(const PascalBack *pb, size_t cue_end) {
+  const Tok *start = pb_code_at(pb, pb->i);
+  const char *word;
+  int paren = 0;
+  int bracket = 0;
+  size_t semi = SIZE_MAX;
+  size_t k;
+  const Tok *semi_tok;
+  const Tok *next;
+  const char *next_word;
+  if (start == NULL) {
+    return false;
+  }
+  word = pb_word(pb);
+  if (pb_open_cond_between(pb, cue_end, start->start) || pb_gap_trivia(pb, cue_end, start->start)) {
+    return false;
+  }
+  if (word[0] == '\0' || is_one_of(word, CUE_COMPOUND)) {
+    return false;
+  }
+  for (k = pb->i; k < pb->ncode; k++) {
+    const Tok *tok = pb_code_at(pb, k);
+    if (tok == NULL) {
+      break;
+    }
+    if (tok_text_is(tok, "(")) {
+      paren++;
+    } else if (tok_text_is(tok, ")") && paren > 0) {
+      paren--;
+    } else if (tok_text_is(tok, "[")) {
+      bracket++;
+    } else if (tok_text_is(tok, "]") && bracket > 0) {
+      bracket--;
+    } else if (paren == 0 && bracket == 0) {
+      if (tok_text_is(tok, ";")) {
+        semi = k;
+        break;
+      }
+      if (k > pb->i && is_one_of(pb_word_at(pb, k), CUE_COMPOUND)) {
+        return false;
+      }
+    }
+  }
+  if (semi == SIZE_MAX) {
+    return false;
+  }
+  semi_tok = pb_code_at(pb, semi);
+  if (semi_tok == NULL || pb_gap_trivia(pb, cue_end, semi_tok->start)) {
+    return false;
+  }
+  next = pb_code_at(pb, semi + 1u);
+  if (next == NULL) {
+    return true;
+  }
+  next_word = pb_word_at(pb, semi + 1u);
+  if (str_eq(next_word, "else") || str_eq(next_word, "otherwise")) {
+    return false;
+  }
+  /* `end` is not written back. A directive after it would sit on this statement. */
+  if (str_eq(next_word, "end")) {
+    size_t after = semi + 2u;
+    const Tok *after_tok = pb_code_at(pb, after);
+    const Tok *prev;
+    const Tok *tail;
+    size_t from_pos;
+    size_t to_pos;
+    if (after_tok != NULL && (tok_text_is(after_tok, ";") || tok_text_is(after_tok, "."))) {
+      after++;
+    }
+    prev = pb_code_at(pb, after == 0 ? 0 : after - 1u);
+    tail = pb_code_at(pb, after);
+    from_pos = prev != NULL ? prev->end : next->end;
+    to_pos = tail != NULL ? tail->start : SIZE_MAX;
+    if (pb_gap_trivia(pb, from_pos, to_pos)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static void pb_parse_headed(PascalBack *pb, int indent, bool bodies) {
   const char *kind = pb_word(pb);
   size_t if_pos = tok_start_or(pb_code_at(pb, pb->i), 0);
-  const char *cue_word = (str_eq(kind, "if") || str_eq(kind, "on")) ? "then" : "do";
+  /* `on E: Exception do` uses do. Only `if` uses then. */
+  const char *cue_word = str_eq(kind, "if") ? "then" : "do";
   size_t cue = pb_find_cue(pb, cue_word);
   const char *header;
   size_t cue_end;
@@ -2405,9 +2869,15 @@ static void pb_parse_headed(PascalBack *pb, int indent, bool bodies) {
   header = pb_flat(pb, pb->i, cue + 1u, false);
   pb->i = cue + 1u;
   cue_end = tok_end_or(pb_code_at(pb, cue), 0);
-  pb_line(pb, indent, ensure_colon(pb->arena, header));
-  pb_parse_cue_body(pb, indent + 4, bodies, cue_end);
-  if ((str_eq(kind, "if") || str_eq(kind, "on"))
+  if (pb_simple_cue(pb, cue_end)) {
+    const char *stmt = pb_take_semi(pb);
+    pb_line(pb, indent, arena_printf(pb->arena, "%s %s", header, stmt));
+  } else {
+    pb_line(pb, indent, ensure_colon(pb->arena, header));
+    pb_parse_cue_body(pb, indent + 4, bodies, cue_end);
+  }
+  /* `else` after `on` belongs to `except`, not to the handler. */
+  if (str_eq(kind, "if")
       && (pb_at(pb, "else") || pb_at(pb, "otherwise"))
       && !pb_if_already_ended(pb)
       && !pb_else_closes_outer(pb, if_pos)) {
@@ -2419,8 +2889,18 @@ static void pb_parse_headed(PascalBack *pb, int indent, bool bodies) {
     if_tok = pb_code_at(pb, pb->i);
     if (str_eq(word, "else") && pb_at(pb, "if") && if_tok != NULL
         && !pb_open_cond_between(pb, else_end, if_tok->start)) {
-      pb_parse_headed(pb, indent, bodies);
-      pb_prefix_else(pb, indent);
+      /* `else` / `{$endif}` / `if` stays two statements. Gluing it makes a
+         dangling else when that ifdef is compiled out. */
+      if (pb_endif_between(pb, else_end, if_tok->start) || pb_mid_between(pb, else_end, if_tok->start)) {
+        pb_line(pb, indent, arena_printf(pb->arena, "%s:", word));
+        pb_pull(pb);
+        pb_flush_trivia(pb, indent);
+        /* {$endif} shares the next statement with this else. {$else} does not. */
+        if (pb_endif_between(pb, else_end, if_tok->start)) pb_note_bare_else(pb);
+      } else {
+        pb_parse_headed(pb, indent, bodies);
+        pb_prefix_else(pb, indent);
+      }
     } else {
       pb_line(pb, indent, arena_printf(pb->arena, "%s:", word));
       pb_parse_cue_body(pb, indent + 4, bodies, else_end);
@@ -2436,9 +2916,14 @@ static void pb_parse_one_arm(PascalBack *pb, int indent, bool bodies) {
   }
 }
 
+static void pb_note_bare_else(PascalBack *pb) {
+  pb->bare_else_at = pb->cue_depth;
+}
+
 static void pb_parse_cue_body(PascalBack *pb, int indent, bool bodies, size_t cue_end) {
   size_t begin_pos;
   bool arms = false;
+  pb->cue_depth++;
   pb_pull(pb);
   begin_pos = tok_start_or(pb_code_at(pb, pb->i), 0);
   if (pb_at(pb, "begin") && pb_endif_between(pb, cue_end, begin_pos)) {
@@ -2447,19 +2932,23 @@ static void pb_parse_cue_body(PascalBack *pb, int indent, bool bodies, size_t cu
     pb->i++;
     pb_parse_sequence(pb, indent + 4, STOP_END, bodies);
     pb_consume_end(pb);
+    pb->cue_depth--;
     return;
   }
   if (pb_at(pb, "begin") && !pb_open_cond_between(pb, cue_end, begin_pos)) {
     pb_unwrap_arm(pb, indent, bodies, false);
+    pb->cue_depth--;
     return;
   }
   if (pb_word(pb)[0] == '\0' || pb_at(pb, "end") || pb_at(pb, "else") || pb_at(pb, "otherwise")
       || pb_at(pb, "until") || pb_at(pb, "except") || pb_at(pb, "finally")) {
     pb_flush_trivia(pb, indent);
+    pb->cue_depth--;
     return;
   }
   pb_parse_one_arm(pb, indent, bodies);
-  while (pb_pending_continues_arm(pb, cue_end) || pb_else_arm_ahead(pb, cue_end)) {
+  while (pb_pending_continues_arm(pb, cue_end) || pb_else_arm_ahead(pb, cue_end) || pb->bare_else_at == pb->cue_depth) {
+    if (pb->bare_else_at == pb->cue_depth) pb->bare_else_at = 0;
     arms = true;
     pb_parse_one_arm(pb, indent, bodies);
   }
@@ -2468,6 +2957,7 @@ static void pb_parse_cue_body(PascalBack *pb, int indent, bool bodies, size_t cu
   } else if (arms) {
     pb_flush_pending(pb, indent);
   }
+  pb->cue_depth--;
 }
 
 static void pb_parse_repeat(PascalBack *pb, int indent, bool bodies) {
@@ -2538,14 +3028,33 @@ static void pb_parse_case(PascalBack *pb, int indent, bool bodies) {
       break;
     }
     if (pb_at(pb, "else") || pb_at(pb, "otherwise")) {
+      size_t else_at = tok_start_or(pb_code_at(pb, pb->i), 0);
+      size_t wrap;
       arm_open = false;
       pb->i++;
+      wrap = pb_wrapping_endif(pb, else_at);
       pb_line(pb, indent + 4, arena_printf(pb->arena, "%s:", word));
       if (pb_at(pb, "begin")) {
         pb_unwrap_arm(pb, indent + 8, bodies, false);
       } else if (!pb_at(pb, "end") && !pb_looks_like_case_label(pb)) {
         pb_parse_item(pb, indent + 8, bodies);
-        if (pb_word(pb)[0] != '\0' && !pb_at(pb, "end") && !pb_at(pb, "else") && !pb_at(pb, "otherwise")) {
+        /* Further statements belong to the else. An {$ENDIF} that closes an
+           {$IFDEF} opened before `else` stays beside `else`, or the arm's
+           `end` survives when that branch is compiled out. */
+        if (wrap != SIZE_MAX) {
+          while (pb->i < pb->ncode && !pb_at(pb, "end") && !pb_at(pb, "else") && !pb_at(pb, "otherwise")) {
+            const Tok *next = pb_code_at(pb, pb->i);
+            size_t before;
+            if (next == NULL || next->start >= wrap) {
+              break;
+            }
+            before = pb->i;
+            pb_parse_item(pb, indent + 8, bodies);
+            if (pb->i == before) {
+              pb->i++;
+            }
+          }
+        } else if (pb_word(pb)[0] != '\0' && !pb_at(pb, "end") && !pb_at(pb, "else") && !pb_at(pb, "otherwise")) {
           pb_parse_sequence(pb, indent + 8, STOP_END, bodies);
         }
       }
@@ -2658,14 +3167,57 @@ static bool pb_member_stop(PascalBack *pb) {
     || str_eq(word, "end") || pb_starts_routine(pb, pb->i);
 }
 
+/* An {$endif} after the section keyword closes a conditional that was already
+   open. The next declaration belongs to the surrounding include, not this section.
+   An {$if} opened after the keyword does not count. */
+static bool pb_section_closed(const PascalBack *pb, size_t section_end) {
+  const Tok *tok = pb_code_at(pb, pb->i);
+  int depth = 0;
+  size_t i;
+  if (tok == NULL) {
+    return false;
+  }
+  for (i = 0; i < pb->ntokens; i++) {
+    const Tok *item = &pb->tokens[i];
+    DirKind kind;
+    if (item->start < section_end) {
+      continue;
+    }
+    if (item->start >= tok->start) {
+      break;
+    }
+    kind = tok_dir_kind(item);
+    if (kind == DK_OPEN) {
+      depth++;
+    } else if (kind == DK_CLOSE) {
+      if (depth == 0) {
+        return true;
+      }
+      depth--;
+    }
+  }
+  return false;
+}
+
+/* `external` immediately before `Name : Type`, not `external name` or `external;`. */
+static bool pb_external_var(const PascalBack *pb) {
+  const Tok *name = pb_code_at(pb, pb->i + 1u);
+  const Tok *colon = pb_code_at(pb, pb->i + 2u);
+  return name != NULL && colon != NULL && name->kind == TOK_IDENT && tok_text_is(colon, ":");
+}
+
 static void pb_parse_section(PascalBack *pb, int indent, bool bodies, bool (*stop_here)(PascalBack *)) {
   const char *kind = pb_word(pb);
+  size_t section_end = tok_end_or(pb_code_at(pb, pb->i), 0);
   (void)bodies;
   pb_line(pb, indent, kind);
   pb->i++;
   while (pb->i < pb->ncode) {
     const char *word;
     const char *text;
+    if (pb_section_closed(pb, section_end)) {
+      break;
+    }
     pb_pull(pb);
     word = pb_word(pb);
     if (word[0] == '\0') {
@@ -2684,6 +3236,13 @@ static void pb_parse_section(PascalBack *pb, int indent, bool bodies, bool (*sto
     }
     if (ends_section(word)) {
       break;
+    }
+    /* `cvar` / `external` before `Name : Type` is its own line, so a comment
+       between `external` and the name stays in front of the name. */
+    if (str_eq(word, "cvar") || (str_eq(word, "external") && pb_external_var(pb))) {
+      pb_line(pb, indent + 4, pb_mark_open(pb, word));
+      pb->i++;
+      continue;
     }
     text = str_eq(kind, "type") ? pb_take_semi(pb) : pb_take_balanced(pb);
     if (text[0] != '\0' && !str_eq(kind, "type") && pb_spread_init(pb, indent + 4, text)) {
@@ -2792,9 +3351,17 @@ static void pb_parse_type_decl(PascalBack *pb, int indent) {
     return;
   }
   {
-    const char *left = pb_flat(pb, from, eq + 1u, true);
-    const char *rest = pb_take_balanced(pb);
-    const char *text = collapse_ws_trim(pb->arena, arena_printf(pb->arena, "%s %s", left, rest));
+    size_t end = pb_clause_end(pb);
+    const char *left;
+    const char *rest;
+    const char *text;
+    if (pb_clause_splits(pb, from, end)) {
+      pb_emit_split(pb, indent, from, end);
+      return;
+    }
+    left = pb_flat(pb, from, eq + 1u, true);
+    rest = pb_take_balanced(pb);
+    text = collapse_ws_trim(pb->arena, arena_printf(pb->arena, "%s %s", left, rest));
     if (text[0] != '\0') {
       pb_line(pb, indent, text);
     }
@@ -2857,6 +3424,13 @@ static void pb_parse_members(PascalBack *pb, int indent) {
   pb_flush_trivia(pb, indent);
 }
 
+/* `SuiteLabel:` then a statement. The colon is not `:=`, and the name is not a keyword. */
+static bool pb_statement_label(const PascalBack *pb) {
+  const Tok *name = pb_code_at(pb, pb->i);
+  const Tok *colon = pb_code_at(pb, pb->i + 1u);
+  return name != NULL && name->kind == TOK_IDENT && tok_text_is(colon, ":");
+}
+
 static void pb_parse_item(PascalBack *pb, int indent, bool bodies) {
   const char *word;
   pb_pull(pb);
@@ -2865,7 +3439,7 @@ static void pb_parse_item(PascalBack *pb, int indent, bool bodies) {
     return;
   }
   if (str_eq(word, "uses") || str_eq(word, "requires") || str_eq(word, "contains") || str_eq(word, "exports")) {
-    pb_line(pb, indent, pb_take_semi(pb));
+    pb_parse_clause(pb, indent);
     return;
   }
   if (is_section(word)) {
@@ -2908,8 +3482,17 @@ static void pb_parse_item(PascalBack *pb, int indent, bool bodies) {
     pb->i++;
     else_end = tok_end_or(pb_code_at(pb, pb->i == 0 ? 0 : pb->i - 1u), 0);
     if (str_eq(word, "else") && pb_at(pb, "if")) {
-      pb_parse_headed(pb, indent, bodies);
-      pb_prefix_else(pb, indent);
+      const Tok *if_tok = pb_code_at(pb, pb->i);
+      /* `else` / `{$endif}` / `if` is the tail of an ifdef, not `else if`. */
+      if (if_tok != NULL && (pb_endif_between(pb, else_end, if_tok->start) || pb_mid_between(pb, else_end, if_tok->start))) {
+        pb_line(pb, indent, arena_printf(pb->arena, "%s:", word));
+        pb_pull(pb);
+        pb_flush_trivia(pb, indent);
+        if (pb_endif_between(pb, else_end, if_tok->start)) pb_note_bare_else(pb);
+      } else {
+        pb_parse_headed(pb, indent, bodies);
+        pb_prefix_else(pb, indent);
+      }
     } else {
       pb_line(pb, indent, arena_printf(pb->arena, "%s:", word));
       pb_parse_cue_body(pb, indent + 4, bodies, else_end);
@@ -2933,6 +3516,23 @@ static void pb_parse_item(PascalBack *pb, int indent, bool bodies) {
   }
   if (pb_looks_like_type_decl(pb)) {
     pb_parse_type_decl(pb, indent);
+    return;
+  }
+  if (pb_statement_label(pb)) {
+    const Tok *name = pb_code_at(pb, pb->i);
+    const char *next;
+    if (name != NULL) {
+      pb->i += 2u;
+      pb_line(pb, indent, arena_printf(pb->arena, "%.*s:", (int)name->len, name->text));
+      if (pb_cur_is(pb, ";")) {
+        pb->i++;
+      } else {
+        next = pb_word(pb);
+        if (next[0] != '\0' && !is_hard_stop(next)) {
+          pb_parse_item(pb, indent + 4, bodies);
+        }
+      }
+    }
     return;
   }
   {

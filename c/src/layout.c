@@ -53,7 +53,10 @@ typedef struct Frame {
   int cond_depth;
   int body_cond;
   bool skip_shell;
+  bool assembler;
   bool kotlin_enum_const;
+  /* A JavaScript method inside an object literal. Its body is not another field. */
+  bool hides_init;
 } Frame;
 
 typedef struct LayoutState {
@@ -76,6 +79,8 @@ typedef struct Classified {
   int *brace_paren;
   size_t nbraces;
   bool closed_init;
+  /* The line pushed a statement brace over an object literal so the method body is not a field. */
+  bool hid_init;
 } Classified;
 
 typedef struct PascalStyle {
@@ -186,8 +191,19 @@ static const char *const PASCAL_BARE[] = {
   "var", "type", "const", "label", "threadvar", "resourcestring",
   "public", "private", "protected", "published", "strict", "strict private",
   "strict protected", "required", "optional", "interface", "implementation",
-  "initialization", "finalization", "contains", "requires", "begin", "asm",
-  "repeat", "try", "except", "finally", "else", "otherwise",
+  "initialization", "finalization", "contains", "requires", "uses", "exports",
+  "begin", "asm", "repeat", "try", "except", "finally", "else", "otherwise",
+};
+static const char *const USES_CLAUSE[] = {
+  "uses", "requires", "contains", "exports",
+};
+static const char *const USES_STOP[] = {
+  "var", "type", "const", "label", "threadvar", "resourcestring",
+  "begin", "end", "implementation", "interface", "initialization", "finalization",
+  "procedure", "function", "constructor", "destructor", "operator", "property",
+  "program", "unit", "library", "package",
+  "if", "while", "for", "repeat", "try", "case", "with", "asm",
+  "public", "private", "protected", "published", "strict",
 };
 static const char *const STMT_NAMES[] = {
   "if", "else", "otherwise", "while", "for", "with", "on", "repeat", "case", "try",
@@ -513,8 +529,21 @@ static const char *header_name(Arena *arena, const Tok *tokens, size_t n) {
   for (i = 0; i < n; i++) {
     if (tok_is(&tokens[i], "(") && i > 0) {
       const Tok *prev = &tokens[i - 1u];
-      if (prev->kind == TOK_IDENT || prev->kind == TOK_KEYWORD) {
-        return arena_printf(arena, "%s()", prev->text);
+      /* `if (` is a condition. A later call (`Assigned (`) is not the frame
+         name either: naming it `Assigned()` skips the statement closer, so
+         the semicolon stays inside an {$ENDIF} wrapped around `else if`. */
+      if (prev->kind == TOK_IDENT) {
+        size_t k;
+        bool control = false;
+        for (k = 0; k < i; k++) {
+          if (tokens[k].kind == TOK_KEYWORD && set_has_ci(STMT_NAMES, sizeof STMT_NAMES / sizeof STMT_NAMES[0], tokens[k].text)) {
+            control = true;
+            break;
+          }
+        }
+        if (!control) {
+          return arena_printf(arena, "%s()", prev->text);
+        }
       }
     }
   }
@@ -891,6 +920,17 @@ static void state_free(LayoutState *state) {
   state->bracecap = 0;
 }
 
+static void drop_frame(Layout *lx) {
+  if (lx->nstack == 0) {
+    return;
+  }
+  if (lx->stack[lx->nstack - 1u].hides_init && lx->state.nbraces > 0
+      && lx->state.braces[lx->state.nbraces - 1u] == BR_STMT) {
+    lx->state.nbraces--;
+  }
+  lx->nstack--;
+}
+
 static void state_push_brace(LayoutState *state, BraceKind kind, int paren) {
   if (state->nbraces == state->bracecap) {
     size_t cap = state->bracecap;
@@ -1084,6 +1124,20 @@ static bool kotlin_value_semi(const Tok *code, size_t n) {
   return false;
 }
 
+/** `Adder anon = new Adder():` closes with `};`. A method `plus():` does not. */
+static bool java_anon_value(const Tok *code, size_t n) {
+  size_t i;
+  if (n < 2u || !tok_is(&code[n - 1u], ":") || !tok_is(&code[n - 2u], ")")) {
+    return false;
+  }
+  for (i = 0; i < n; i++) {
+    if (tok_is(&code[i], "=")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool kotlin_annotation_only(const Tok *code, size_t n) {
   size_t i = 0;
   bool any = false;
@@ -1167,6 +1221,11 @@ static Classified classify_line(const LogicalLine *line, const LayoutState *stat
         local.ternary--;
       } else if (is_last && at_statement_level(local.braces, local.brace_paren, local.nbraces, local.paren, local.bracket)) {
         block_colon = true;
+      } else if (is_last && lang == LANG_JAVASCRIPT && i > 0 && tok_is(&code[i - 1u], ")") && local.bracket == 0
+        && local.nbraces > 0 && local.braces[local.nbraces - 1u] == BR_INIT) {
+        block_colon = true;
+        state_push_brace(&local, BR_STMT, local.paren);
+        out.hid_init = true;
       }
     }
   }
@@ -1253,6 +1312,20 @@ static bool ends_space(const char *text) {
   return n > 0 && rt_is_space(text[n - 1u]);
 }
 
+static bool offside_open_comment(const Tok *tok) {
+  return tok != NULL && tok->kind == TOK_COMMENT && tok->text != NULL && strcmp(tok->text, "{offside:open}") == 0;
+}
+
+static bool line_offside_open(const LogicalLine *line) {
+  size_t i;
+  for (i = 0; i < line->ntokens; i++) {
+    if (offside_open_comment(&line->tokens[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static SegBuf render_line(Arena *arena, const LogicalLine *line, ColonMode colon, const char *terminator, bool skip_lead) {
   SegBuf segs;
   size_t last_code = (size_t)-1;
@@ -1270,6 +1343,9 @@ static SegBuf render_line(Arena *arena, const LogicalLine *line, ColonMode colon
     const Tok *tok = &line->tokens[n];
     bool colon_here = n == last_code && tok_is(tok, ":");
     const char *gap = n < line->ngaps && line->gaps[n] != NULL ? line->gaps[n] : "";
+    if (offside_open_comment(tok)) {
+      continue;
+    }
     seg_push(arena, &segs, gap, false);
     if (colon_here && colon == COL_BRACE) {
       const char *prev = segs.len > 0 ? segs.items[segs.len - 1u].text : "";
@@ -1569,10 +1645,133 @@ static char **pascal_words(Arena *arena, const Tok *code, size_t n, size_t *out_
   return words;
 }
 
+/* A sibling {$else} that is itself begin/asm (or a declaration section) already
+   has a shell. A plain statement still needs the routine's begin/end. */
+static bool pascal_arm_shell(Arena *arena, const Tok *code, size_t n) {
+  size_t nw = 0;
+  char **words = pascal_words(arena, code, n, &nw);
+  bool shell = nw > 0 && (strcmp(words[0], "begin") == 0 || strcmp(words[0], "asm") == 0
+    || strcmp(words[0], "var") == 0 || strcmp(words[0], "const") == 0
+    || strcmp(words[0], "type") == 0 || strcmp(words[0], "label") == 0
+    || strcmp(words[0], "resourcestring") == 0);
+  free(words);
+  return shell;
+}
+
+static bool pascal_branch_arms_shelled(Layout *lx, size_t index, int around) {
+  int depth = around;
+  bool check = false;
+  size_t i;
+  if (around <= 0) {
+    return false;
+  }
+  for (i = index + 1u; i < lx->nlogical; i++) {
+    LogicalLine *line = &lx->logical[i];
+    LineKind kind = line_kind(line);
+    if (kind == LK_BLANK || kind == LK_COMMENT) {
+      continue;
+    }
+    if (kind == LK_DIRECTIVE) {
+      CondKind role = cond_kind(lx->arena, join_text(lx->arena, line->tokens, line->ntokens));
+      if (role == CK_OPEN) {
+        depth++;
+      } else if (role == CK_CLOSE) {
+        depth--;
+        if (depth < around) {
+          return true;
+        }
+      } else if (role == CK_MID && depth == around) {
+        check = true;
+      }
+      continue;
+    }
+    if (check) {
+      size_t n = 0;
+      Tok *code = code_tokens(line, &n);
+      bool shell = pascal_arm_shell(lx->arena, code, n);
+      free(code);
+      if (!shell) {
+        return false;
+      }
+      check = false;
+    }
+  }
+  return true;
+}
+
+/* `label` / `Fail` is still the declaration. A bare name must not open `begin`. */
+static bool pascal_label_name_line(const Tok *code, size_t n) {
+  bool any = false;
+  size_t i;
+  if (n == 0) {
+    return false;
+  }
+  for (i = 0; i < n; i++) {
+    if (tok_is(&code[i], ",")) {
+      continue;
+    }
+    if (code[i].kind == TOK_IDENT || code[i].kind == TOK_NUMBER) {
+      any = true;
+      continue;
+    }
+    return false;
+  }
+  return any;
+}
+
+static bool pascal_label_continuation(Layout *lx, size_t index, const Tok *code, size_t n) {
+  int indent;
+  size_t i;
+  if (!pascal_label_name_line(code, n)) {
+    return false;
+  }
+  indent = indent_of(&lx->logical[index]);
+  i = index;
+  while (i > 0) {
+    size_t cn = 0;
+    Tok *prev;
+    LineKind kind;
+    const char *head;
+    bool names;
+    i--;
+    kind = line_kind(&lx->logical[i]);
+    if (kind == LK_BLANK || kind == LK_COMMENT || kind == LK_DIRECTIVE) {
+      continue;
+    }
+    if (kind != LK_CODE) {
+      return false;
+    }
+    prev = code_tokens(&lx->logical[i], &cn);
+    head = cn == 0 ? "" : lower_tok(lx->arena, &prev[0]);
+    names = pascal_label_name_line(prev, cn);
+    if (strcmp(head, "label") == 0) {
+      bool under = indent > indent_of(&lx->logical[i]);
+      free(prev);
+      return under;
+    }
+    free(prev);
+    if (!names) {
+      return false;
+    }
+  }
+  return false;
+}
+
 static bool words_has(char **words, size_t n, const char *word) {
   size_t i;
   for (i = 0; i < n; i++) {
     if (strcmp(words[i], word) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* `class helper for` is those two words in order. `for helper.FStep` is a loop. */
+static bool words_seq(char **words, size_t n, const char *a, const char *b) {
+  size_t i;
+  for (i = 0; i + 1u < n; i++) {
+    if (strcmp(words[i], a) == 0 && strcmp(words[i + 1u], b) == 0) {
       return true;
     }
   }
@@ -1603,6 +1802,24 @@ static PascalStyle style_closed(void) {
   return style;
 }
 
+/* `BVal.Operator` is a field. A routine word counts only when it is not a selector. */
+static bool bare_word(const Tok *code, size_t n, const char *word) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (code[i].kind == TOK_DIRECTIVE) {
+      continue;
+    }
+    if (!rt_eq_ci(code[i].text, code[i].len, word)) {
+      continue;
+    }
+    if (i > 0u && tok_is(&code[i - 1u], ".")) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 static PascalStyle pascal_style(Arena *arena, const Tok *code, size_t n) {
   PascalStyle style = style_closed();
   size_t nw = 0;
@@ -1622,8 +1839,8 @@ static PascalStyle pascal_style(Arena *arena, const Tok *code, size_t n) {
     type_at--;
   }
   type_word = nw == 0 ? "" : words[type_at];
-  if (words_has(words, nw, "procedure") || words_has(words, nw, "function") || words_has(words, nw, "constructor")
-      || words_has(words, nw, "destructor") || words_has(words, nw, "operator")) {
+  if (bare_word(code, n, "procedure") || bare_word(code, n, "function") || bare_word(code, n, "constructor")
+      || bare_word(code, n, "destructor") || bare_word(code, n, "operator")) {
     style.open = true;
     style.colon = routine_colon(code, n);
     style.opener = OP_BEGIN;
@@ -1632,7 +1849,7 @@ static PascalStyle pascal_style(Arena *arena, const Tok *code, size_t n) {
     free(words);
     return style;
   }
-  if (words_has(words, nw, "program") || words_has(words, nw, "library")) {
+  if (bare_word(code, n, "program") || bare_word(code, n, "library")) {
     style.open = true;
     style.colon = routine_colon(code, n);
     style.opener = OP_BEGIN;
@@ -1679,7 +1896,7 @@ static PascalStyle pascal_style(Arena *arena, const Tok *code, size_t n) {
   objc = words_has(words, nw, "objcclass") || words_has(words, nw, "objccategory") || words_has(words, nw, "objcprotocol");
   if (strcmp(type_word, "record") == 0 || strcmp(type_word, "object") == 0 || strcmp(type_word, "dispinterface") == 0
       || strcmp(type_word, "objcclass") == 0 || strcmp(type_word, "objccategory") == 0 || strcmp(type_word, "objcprotocol") == 0
-      || (words_has(words, nw, "helper") && words_has(words, nw, "for"))) {
+      || words_seq(words, nw, "helper", "for")) {
     style.open = true;
     style.colon = COL_DROP;
     style.opener = OP_NONE;
@@ -1691,8 +1908,8 @@ static PascalStyle pascal_style(Arena *arena, const Tok *code, size_t n) {
       && (strcmp(type_word, "class") == 0 || strcmp(type_word, "interface") == 0 || strcmp(prev, ")") == 0 || objc)
       && (words_has(words, nw, "class") || words_has(words, nw, "object") || words_has(words, nw, "interface")
           || words_has(words, nw, "dispinterface") || objc)
-      && !words_has(words, nw, "procedure") && !words_has(words, nw, "function") && !words_has(words, nw, "constructor")
-      && !words_has(words, nw, "destructor") && !words_has(words, nw, "operator")) {
+      && !bare_word(code, n, "procedure") && !bare_word(code, n, "function") && !bare_word(code, n, "constructor")
+      && !bare_word(code, n, "destructor") && !bare_word(code, n, "operator")) {
     style.open = true;
     style.colon = COL_DROP;
     style.opener = OP_NONE;
@@ -1727,6 +1944,39 @@ static PascalStyle pascal_style(Arena *arena, const Tok *code, size_t n) {
   free(words);
   style.open = false;
   return style;
+}
+
+/* `begin:` alone. `class of` and `record` share the same closer shape. */
+static bool lone_begin(const Tok *code, size_t n) {
+  size_t i;
+  int words = 0;
+  bool begin = false;
+  for (i = 0; i < n; i++) {
+    if (code[i].kind == TOK_DIRECTIVE || tok_is(&code[i], ":")) {
+      continue;
+    }
+    words++;
+    begin = rt_eq_ci(code[i].text, code[i].len, "begin");
+  }
+  return words == 1 && begin;
+}
+
+/* A unit initialization is a `begin:` nothing encloses and nothing follows.
+   A procedure body at column 0 still has a later declaration or `end.`. */
+static bool begin_closes_unit(const Layout *lx, size_t index, int indent) {
+  size_t i;
+  if (lx->nstack > 0 || lx->has_pending) {
+    return false;
+  }
+  for (i = index + 1u; i < lx->nlogical; i++) {
+    if (line_kind(&lx->logical[i]) != LK_CODE) {
+      continue;
+    }
+    if (indent_of(&lx->logical[i]) <= indent) {
+      return false;
+    }
+  }
+  return true;
 }
 
 static bool depth0_text(const Tok *code, size_t n, const char *text) {
@@ -1810,6 +2060,156 @@ static bool pascal_declaration(Arena *arena, const Tok *code, size_t n) {
   result = depth0_text(code, n, "=");
   free(words);
   return result;
+}
+
+static const Tok *plain_last(const Tok *code, size_t n) {
+  size_t i = n;
+  while (i > 0) {
+    i--;
+    if (code[i].kind != TOK_DIRECTIVE) {
+      return &code[i];
+    }
+  }
+  return NULL;
+}
+
+static const Tok *plain_first(const Tok *code, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (code[i].kind != TOK_DIRECTIVE) {
+      return &code[i];
+    }
+  }
+  return NULL;
+}
+
+static bool ends_comma(const Tok *code, size_t n) {
+  const Tok *last = plain_last(code, n);
+  return last != NULL && tok_is(last, ",");
+}
+
+static bool starts_uses_tail(Arena *arena, const Tok *code, size_t n) {
+  const Tok *first = plain_first(code, n);
+  const char *t;
+  if (first == NULL) {
+    return false;
+  }
+  t = lower_tok(arena, first);
+  return strcmp(t, ",") == 0 || strcmp(t, "in") == 0;
+}
+
+/* A uses-list line: names, commas, `in 'file'`. A call or assignment is a statement. */
+static bool pascal_uses_item(Arena *arena, const Tok *code, size_t n) {
+  size_t nw = 0;
+  char **words = pascal_words(arena, code, n, &nw);
+  const char *head = nw == 0 ? "" : words[0];
+  size_t i;
+  bool any = false;
+  if (nw == 0) {
+    free(words);
+    return false;
+  }
+  if (HAS_C(USES_CLAUSE, head)) {
+    bool bare = nw == 1;
+    free(words);
+    return bare;
+  }
+  if (HAS_C(USES_STOP, head)) {
+    free(words);
+    return false;
+  }
+  free(words);
+  for (i = 0; i < n; i++) {
+    const char *t;
+    if (code[i].kind == TOK_DIRECTIVE) {
+      continue;
+    }
+    any = true;
+    t = lower_tok(arena, &code[i]);
+    if (strcmp(t, ",") == 0 || strcmp(t, ".") == 0 || strcmp(t, "in") == 0) {
+      continue;
+    }
+    if (code[i].kind == TOK_IDENT || code[i].kind == TOK_STRING || code[i].kind == TOK_NUMBER || code[i].kind == TOK_CHAR) {
+      continue;
+    }
+    return false;
+  }
+  return any;
+}
+
+/* The current line is still the uses clause opened by a bare `uses`. */
+static bool pascal_uses_open(Layout *lx, size_t index) {
+  size_t hn = 0;
+  Tok *here;
+  bool tail;
+  size_t i;
+  if (index >= lx->nlogical) {
+    return false;
+  }
+  here = code_tokens(&lx->logical[index], &hn);
+  if (!pascal_uses_item(lx->arena, here, hn)) {
+    free(here);
+    return false;
+  }
+  tail = starts_uses_tail(lx->arena, here, hn);
+  free(here);
+  i = index;
+  while (i > 0) {
+    size_t cn = 0;
+    Tok *prev;
+    size_t nw = 0;
+    char **words;
+    const char *head;
+    bool comma;
+    LineKind kind;
+    i--;
+    kind = line_kind(&lx->logical[i]);
+    if (kind == LK_BLANK || kind == LK_COMMENT || kind == LK_DIRECTIVE) {
+      continue;
+    }
+    if (kind != LK_CODE) {
+      return false;
+    }
+    prev = code_tokens(&lx->logical[i], &cn);
+    words = pascal_words(lx->arena, prev, cn, &nw);
+    head = nw == 0 ? "" : words[0];
+    comma = ends_comma(prev, cn);
+    if (HAS_C(USES_CLAUSE, head) && (nw == 1 || comma || tail)) {
+      free(words);
+      free(prev);
+      return true;
+    }
+    if (!pascal_uses_item(lx->arena, prev, cn)) {
+      free(words);
+      free(prev);
+      return false;
+    }
+    free(words);
+    free(prev);
+    if (comma || tail) {
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+/* A uses item that still has units after it. The semicolon belongs on the last item. */
+static bool pascal_uses_holds_comma(Layout *lx, size_t index, const Tok *code, size_t n) {
+  size_t nw = 0;
+  char **words;
+  const char *head;
+  if (!ends_comma(code, n)) {
+    return false;
+  }
+  words = pascal_words(lx->arena, code, n, &nw);
+  head = nw == 0 ? "" : words[0];
+  if (HAS_C(USES_CLAUSE, head)) {
+    free(words);
+    return true;
+  }
+  free(words);
+  return pascal_uses_open(lx, index);
 }
 
 static const char *pascal_end_modifier(Arena *arena, const LogicalLine *line) {
@@ -1965,6 +2365,23 @@ static LogicalLine *group_lines(Arena *arena, const char *source, size_t nsrc, c
       to = nsrc;
     }
     apply_gap(&group, source + from, to - from, &tokens[i]);
+    /* Newlines inside a comment, string, or directive are not in the gap. */
+    {
+      size_t begin = tokens[i].start;
+      size_t tend = tokens[i].end;
+      size_t k;
+      if (begin > nsrc) {
+        begin = nsrc;
+      }
+      if (tend > nsrc) {
+        tend = nsrc;
+      }
+      for (k = begin; k < tend; k++) {
+        if (source[k] == '\n') {
+          group.line_no++;
+        }
+      }
+    }
     pos = tokens[i].end;
     if (pos > nsrc) {
       pos = nsrc;
@@ -2028,6 +2445,38 @@ static void emit_logical(Layout *lx, const LogicalLine *line, const char *termin
   SegBuf segs = render_line(lx->arena, line, COL_KEEP, terminator, false);
   explode_into(lx, segs.items, segs.len, line->no);
   free(segs.items);
+}
+
+/* A code line can close an ifdef opened on the previous line (`{$IFDEF} X` / `Name , {$ENDIF} Y`).
+   That close has to count, or a later endif that wraps the whole statement is kept before `end`. */
+static void note_inline_cond(Layout *lx, const LogicalLine *line) {
+  Frame *top;
+  size_t i;
+  if (lx->profile->id != LANG_PASCAL || line_kind(line) != LK_CODE || lx->nstack == 0) {
+    return;
+  }
+  top = &lx->stack[lx->nstack - 1u];
+  if (indent_of(line) < top->body_indent) {
+    return;
+  }
+  for (i = 0; i < line->ntokens; i++) {
+    CondKind role;
+    if (line->tokens[i].kind != TOK_DIRECTIVE) {
+      continue;
+    }
+    role = cond_kind(lx->arena, line->tokens[i].text);
+    /* `{$IFDEF}` on its own line is already counted. An `{$ENDIF}` at the end of
+       the next declaration closes it. An inline `{$IFDEF}` belongs to the
+       declaration it sits on, so it must not also raise the routine's depth. */
+    if (top->delayed_begin && !top->body_started && role == CK_CLOSE && top->cond_depth > 0) {
+      top->cond_depth--;
+    }
+    if (role == CK_OPEN) {
+      top->body_cond++;
+    } else if (role == CK_CLOSE && top->body_cond > 0) {
+      top->body_cond--;
+    }
+  }
 }
 
 static void flush_held(Layout *lx) {
@@ -2185,6 +2634,108 @@ static void unshift_held(Layout *lx, const LogicalLine *lines, size_t n) {
   lx->nheld += n;
 }
 
+static void note_cond(int *depth, CondKind role) {
+  if (role == CK_OPEN) {
+    (*depth)++;
+  } else if (role == CK_CLOSE && *depth > 0) {
+    (*depth)--;
+  }
+}
+
+static int cond_depth_before(const Layout *lx, int line_no) {
+  int depth = 0;
+  size_t i;
+  for (i = 0; i < lx->nlogical; i++) {
+    LogicalLine *line = &lx->logical[i];
+    if (line->no >= line_no) {
+      break;
+    }
+    if (line_kind(line) != LK_DIRECTIVE) {
+      continue;
+    }
+    note_cond(&depth, cond_kind(lx->arena, join_text(lx->arena, line->tokens, line->ntokens)));
+  }
+  return depth;
+}
+
+/* Depth of conditionals already open at the routine that contains this statement.
+   The frame has been popped, so the stack is its parents. */
+static int routine_cond_floor(const Layout *lx) {
+  size_t i;
+  if (lx->nstack == 0) {
+    return 0;
+  }
+  for (i = lx->nstack; i-- > 0;) {
+    if (!statement_name(lx->stack[i].name)) {
+      return cond_depth_before(lx, lx->stack[i].line);
+    }
+  }
+  return 0;
+}
+
+/* A trailing {$ENDIF} that closes a conditional opened before the enclosing
+   routine must not take the statement's semicolon. That semicolon would survive
+   at implementation level when the routine is compiled out. An {$ENDIF} opened
+   inside the routine (an else arm, a wrapped statement) still owns the semicolon. */
+static bool trailing_endif_is_outer(const Layout *lx, const Frame *frame, const LogicalLine *closes, size_t nclose, size_t keep) {
+  int floor;
+  int depth;
+  size_t i;
+  int first;
+  bool outer = false;
+  (void)frame;
+  if (nclose <= keep || closes == NULL) {
+    return false;
+  }
+  first = closes[keep].no;
+  floor = routine_cond_floor(lx);
+  depth = cond_depth_before(lx, first);
+  for (i = keep; i < nclose; i++) {
+    if (line_kind(&closes[i]) != LK_DIRECTIVE) {
+      continue;
+    }
+    if (cond_kind(lx->arena, join_text(lx->arena, closes[i].tokens, closes[i].ntokens)) != CK_CLOSE) {
+      continue;
+    }
+    if (depth <= floor) {
+      outer = true;
+    }
+    if (depth > 0) {
+      depth--;
+    }
+  }
+  return outer;
+}
+
+/* An {$ENDIF} emitted past this statement's bodyCond closes a conditional a
+   parent counted. The frame is already off the stack. Leave the count and the
+   parent keeps the next {$ENDIF} in front of its end. */
+static void note_ancestor_body_cond(Layout *lx, const LogicalLine *lines, size_t from, size_t to) {
+  size_t i;
+  if (lines == NULL) {
+    return;
+  }
+  for (i = from; i < to; i++) {
+    int col;
+    size_t s;
+    if (line_kind(&lines[i]) != LK_DIRECTIVE) {
+      continue;
+    }
+    if (cond_kind(lx->arena, join_text(lx->arena, lines[i].tokens, lines[i].ntokens)) != CK_CLOSE) {
+      continue;
+    }
+    col = col_of(&lines[i]);
+    for (s = lx->nstack; s > 0; s--) {
+      Frame *ancestor = &lx->stack[s - 1u];
+      if (col < ancestor->body_indent || ancestor->body_cond <= 0) {
+        continue;
+      }
+      ancestor->body_cond--;
+      break;
+    }
+  }
+}
+
 static void close_statement(Layout *lx, Frame *frame, int source_line, bool attaches) {
   bool statement;
   bool in_case;
@@ -2199,7 +2750,11 @@ static void close_statement(Layout *lx, Frame *frame, int source_line, bool atta
   }
   statement = statement_name(frame->name);
   in_case = lx->nstack > 0 && strcmp(lx->stack[lx->nstack - 1u].name, "case") == 0;
-  can_move = statement && !in_case && lx->profile->id == LANG_PASCAL && frame->closer == CL_END && !frame->dot && !frame->skip_shell;
+  /* A {$ENDIF} opened in this body has to precede `end`, or an undefined
+     {$IFDEF} skips the end and the next case label falls outside the case.
+     An {$ENDIF} that wraps a case-else stays after `end` and must not grow a
+     semicolon: {$ENDIF}; is an empty arm when that else is compiled out. */
+  can_move = statement && lx->profile->id == LANG_PASCAL && frame->closer == CL_END && !frame->dot && !frame->skip_shell;
   closes = can_move ? take_trailing_closes(lx, frame->header_indent, &nclose) : NULL;
   if (nclose > 0 && frame->body_cond > 0) {
     int remaining = frame->body_cond;
@@ -2226,15 +2781,23 @@ static void close_statement(Layout *lx, Frame *frame, int source_line, bool atta
     free(closes);
     return;
   }
-  close_frame(lx, frame, source_line, NULL, false, nclose == keep);
-  if (nclose == keep) {
-    free(closes);
-    return;
+  note_ancestor_body_cond(lx, closes, keep, nclose);
+  {
+    bool outer = trailing_endif_is_outer(lx, frame, closes, nclose, keep);
+    close_frame(lx, frame, source_line, NULL, false, nclose == keep || outer);
+    if (nclose == keep) {
+      free(closes);
+      return;
+    }
+    for (i = keep; i < nclose; i++) {
+      emit_logical(lx, &closes[i], "");
+    }
+    if (outer) {
+      free(closes);
+      return;
+    }
   }
-  for (i = keep; i < nclose; i++) {
-    emit_logical(lx, &closes[i], "");
-  }
-  if (lx->nout > 0) {
+  if (!in_case && lx->nout > 0) {
     OutLine *last = &lx->out[lx->nout - 1u];
     OutSeg *next = arena_alloc(lx->arena, (last->nsegs + 1u) * sizeof(OutSeg), sizeof(void *));
     if (last->nsegs > 0) {
@@ -2254,15 +2817,6 @@ static void partition_held(Layout *lx, int limit, bool strict_gt, LogicalLine **
   *outer = NULL;
   *ni = 0;
   *no = 0;
-  for (i = 0; i < lx->nheld; i++) {
-    int col = col_of(&lx->held[i]);
-    bool inside = strict_gt ? col > limit : col >= limit;
-    if (inside) {
-      *inner = grow_to(*inner, ni, *ni + 1u, sizeof(LogicalLine));
-      /* grow_to updates *ni as cap if we pass ni as cap. Don't. */
-    }
-  }
-  free(*inner);
   *inner = rt_malloc_array(lx->nheld + 1u, sizeof(LogicalLine));
   *outer = rt_malloc_array(lx->nheld + 1u, sizeof(LogicalLine));
   *ni = 0;
@@ -2534,6 +3088,30 @@ static int statement_start_indent(Layout *lx, size_t index, const LogicalLine *l
   return indent;
 }
 
+/* `if ... then Halt(1)` is finished. A directive after it is the next statement. */
+static bool pascal_cue_has_statement(const Tok *code, size_t code_n) {
+  int paren = 0;
+  int bracket = 0;
+  size_t i;
+  for (i = 0; i < code_n; i++) {
+    const Tok *tok = &code[i];
+    if (tok_is(tok, "(")) {
+      paren++;
+    } else if (tok_is(tok, ")") && paren > 0) {
+      paren--;
+    } else if (tok_is(tok, "[")) {
+      bracket++;
+    } else if (tok_is(tok, "]") && bracket > 0) {
+      bracket--;
+    } else if (paren == 0 && bracket == 0 && tok->text != NULL
+               && (rt_eq_ci(tok->text, tok->len, "then") || rt_eq_ci(tok->text, tok->len, "do"))
+               && i + 1u < code_n) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool directive_before_next(const Layout *lx, size_t index, size_t until) {
   size_t i;
   if (until == (size_t)-1) {
@@ -2555,7 +3133,161 @@ static bool directive_before_next(const Layout *lx, size_t index, size_t until) 
   return false;
 }
 
+static const char *const EXPR_CONT[] = {
+  "(", "[", ".", "^", "+", "-", "*", "/",
+  "=", "<", ">", "<>", "<=", ">=", "><", ":=",
+  "div", "mod", "and", "or", "xor", "shl", "shr", "in", "as", "is",
+};
+
+static bool expr_continues_tok(Arena *arena, const Tok *tok) {
+  if (tok == NULL || tok->kind == TOK_DIRECTIVE || tok->kind == TOK_COMMENT) {
+    return false;
+  }
+  return set_has_ci(EXPR_CONT, sizeof EXPR_CONT / sizeof EXPR_CONT[0], lower_tok(arena, tok));
+}
+
+static const Tok *first_value_tok(const Tok *tokens, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (tokens[i].kind != TOK_DIRECTIVE && tokens[i].kind != TOK_COMMENT) {
+      return &tokens[i];
+    }
+  }
+  return NULL;
+}
+
+static bool following_expr_continues(const Layout *lx, size_t from) {
+  size_t i;
+  for (i = from; i < lx->nlogical; i++) {
+    LineKind kind = line_kind(&lx->logical[i]);
+    Tok *code;
+    size_t n = 0;
+    const Tok *first;
+    bool yes;
+    if (kind == LK_BLANK || kind == LK_COMMENT || kind == LK_DIRECTIVE) {
+      continue;
+    }
+    if (kind != LK_CODE) {
+      continue;
+    }
+    code = code_tokens(&lx->logical[i], &n);
+    first = first_value_tok(code, n);
+    yes = expr_continues_tok(lx->arena, first);
+    free(code);
+    return yes;
+  }
+  return false;
+}
+
+/* Dest := {$IFDEF} Name / {$ELSE} / Other {$ENDIF}(Arg) is one cast.
+   A semicolon on the first arm splits it. A finished value keeps its semicolon. */
+static bool pascal_ifdef_expr_continues(const Layout *lx, size_t index, const Tok *code, size_t n) {
+  int paren = 0;
+  int bracket = 0;
+  int cond = 0;
+  int split_at = -1;
+  bool await_open = false;
+  int depth;
+  size_t i;
+  if (n == 0) {
+    return false;
+  }
+  for (i = 0; i < n; i++) {
+    const Tok *tok = &code[i];
+    if (tok_is(tok, "(")) {
+      paren++;
+    } else if (tok_is(tok, ")") && paren > 0) {
+      paren--;
+    } else if (tok_is(tok, "[")) {
+      bracket++;
+    } else if (tok_is(tok, "]") && bracket > 0) {
+      bracket--;
+    } else if (tok->kind == TOK_DIRECTIVE) {
+      CondKind role = cond_kind(lx->arena, tok->text);
+      if (role == CK_OPEN) {
+        if (await_open && paren == 0 && bracket == 0) {
+          split_at = cond;
+        }
+        cond++;
+      } else if (role == CK_CLOSE && cond > 0) {
+        cond--;
+        if (cond <= split_at) {
+          split_at = -1;
+        }
+      }
+      await_open = false;
+      continue;
+    }
+    if (paren == 0 && bracket == 0 && (tok_is(tok, ":=") || tok_is(tok, "="))) {
+      await_open = true;
+      continue;
+    }
+    await_open = false;
+  }
+  if (split_at < 0 || cond <= split_at) {
+    return false;
+  }
+  depth = cond;
+  for (i = index + 1u; i < lx->nlogical; i++) {
+    LineKind kind = line_kind(&lx->logical[i]);
+    Tok *line_code;
+    size_t ln = 0;
+    size_t t;
+    bool decided = false;
+    bool yes = false;
+    if (kind == LK_BLANK || kind == LK_COMMENT) {
+      continue;
+    }
+    if (kind == LK_DIRECTIVE) {
+      CondKind role = cond_kind(lx->arena, join_text(lx->arena, lx->logical[i].tokens, lx->logical[i].ntokens));
+      if (role == CK_OPEN) {
+        depth++;
+      } else if (role == CK_CLOSE && depth > 0) {
+        depth--;
+        if (depth <= split_at) {
+          return following_expr_continues(lx, i + 1u);
+        }
+      }
+      continue;
+    }
+    if (kind != LK_CODE) {
+      continue;
+    }
+    line_code = code_tokens(&lx->logical[i], &ln);
+    for (t = 0; t < ln; t++) {
+      const Tok *tok = &line_code[t];
+      CondKind role;
+      const Tok *rest;
+      if (tok->kind != TOK_DIRECTIVE) {
+        continue;
+      }
+      role = cond_kind(lx->arena, tok->text);
+      if (role == CK_OPEN) {
+        depth++;
+        continue;
+      }
+      if (role != CK_CLOSE || depth <= 0) {
+        continue;
+      }
+      depth--;
+      if (depth > split_at) {
+        continue;
+      }
+      rest = t + 1u < ln ? first_value_tok(line_code + t + 1u, ln - (t + 1u)) : NULL;
+      yes = rest != NULL ? expr_continues_tok(lx->arena, rest) : following_expr_continues(lx, i + 1u);
+      decided = true;
+      break;
+    }
+    free(line_code);
+    if (decided) {
+      return yes;
+    }
+  }
+  return false;
+}
+
 static bool branch_ends_before_body(Layout *lx, size_t index) {
+  int header = indent_of(&lx->logical[index]);
   size_t i;
   for (i = index + 1u; i < lx->nlogical; i++) {
     LineKind kind = line_kind(&lx->logical[i]);
@@ -2567,9 +3299,125 @@ static bool branch_ends_before_body(Layout *lx, size_t index) {
       return false;
     }
     role = cond_kind(lx->arena, join_text(lx->arena, lx->logical[i].tokens, lx->logical[i].ntokens));
+    /* An indented {$endif} is inside the body, so `then begin` stays ahead of it,
+       unless the next code line is the shared `begin` after that {$endif}.
+       An indented {$else} still splits two headers that share that begin. */
+    if (indent_of(&lx->logical[i]) > header && role == CK_CLOSE) {
+      size_t j;
+      bool saw_statement = false;
+      for (j = i + 1u; j < lx->nlogical; j++) {
+        LineKind next_kind = line_kind(&lx->logical[j]);
+        Tok *next_code;
+        size_t nn = 0;
+        bool shared;
+        if (next_kind == LK_BLANK || next_kind == LK_COMMENT || next_kind == LK_DIRECTIVE) {
+          continue;
+        }
+        next_code = code_tokens(&lx->logical[j], &nn);
+        shared = nn > 0 && rt_eq_ci(next_code[0].text, next_code[0].len, "begin");
+        free(next_code);
+        if (shared) {
+          return true;
+        }
+        saw_statement = true;
+        break;
+      }
+      if (!saw_statement) {
+        return false;
+      }
+      /* The statement after {$endif} is shared with the arm that is off.
+         Keep begin/end only when a later conditional still wraps that end. */
+      for (j = j + 1u; j < lx->nlogical; j++) {
+        LineKind next_kind = line_kind(&lx->logical[j]);
+        if (next_kind == LK_BLANK || next_kind == LK_COMMENT) {
+          continue;
+        }
+        if (indent_of(&lx->logical[j]) <= header) {
+          break;
+        }
+        if (next_kind == LK_DIRECTIVE
+            && cond_kind(lx->arena, join_text(lx->arena, lx->logical[j].tokens, lx->logical[j].ntokens)) == CK_OPEN) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (indent_of(&lx->logical[i]) > header) {
+      /* An indented {$ifdef} wraps this header's own statement. Keep scanning.
+         An indented {$else} still splits two headers that share the begin. */
+      if (role == CK_OPEN) {
+        continue;
+      }
+      return role != CK_CLOSE;
+    }
     return role == CK_CLOSE || role == CK_MID;
   }
   return false;
+}
+
+static bool include_word_end(char c) {
+  return c == '\0' || !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_');
+}
+
+static bool starts_ci_word(const char *p, const char *word) {
+  size_t i;
+  for (i = 0; word[i] != '\0'; i++) {
+    char c = p[i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (char)(c - 'A' + 'a');
+    }
+    if (c != word[i]) {
+      return false;
+    }
+  }
+  return include_word_end(p[i]);
+}
+
+static bool directive_is_include(const char *text) {
+  const char *p = text == NULL ? "" : text;
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+    p++;
+  }
+  if (p[0] != '{' || p[1] != '$') {
+    return false;
+  }
+  p += 2;
+  while (*p == ' ' || *p == '\t') {
+    p++;
+  }
+  if (starts_ci_word(p, "include")) {
+    return true;
+  }
+  if ((p[0] == 'i' || p[0] == 'I') && include_word_end(p[1])) {
+    p++;
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    return *p != '+' && *p != '-';
+  }
+  return false;
+}
+
+static bool include_only_body(Layout *lx, size_t index, int header_indent) {
+  bool saw = false;
+  size_t i;
+  for (i = index + 1u; i < lx->nlogical; i++) {
+    LineKind kind = line_kind(&lx->logical[i]);
+    if (kind == LK_BLANK || kind == LK_COMMENT) {
+      continue;
+    }
+    if (kind == LK_CODE) {
+      if (indent_of(&lx->logical[i]) <= header_indent) {
+        break;
+      }
+      return false;
+    }
+    if (kind == LK_DIRECTIVE && indent_of(&lx->logical[i]) > header_indent
+        && directive_is_include(join_text(lx->arena, lx->logical[i].tokens, lx->logical[i].ntokens))) {
+      saw = true;
+    }
+  }
+  return saw;
 }
 
 static bool single_statement_body(Layout *lx, size_t index, int header_indent) {
@@ -2867,7 +3715,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             hold(&lx, outer[h]);
           }
           close_frame(&lx, &top, line->no, NULL, false, true);
-          lx.nstack--;
+          drop_frame(&lx);
           free(inner);
           free(outer);
         }
@@ -2952,6 +3800,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
       int last_closed = -1;
       bool absorbed = false;
       bool absorbed_hang = false;
+      bool no_else_glue = false;
       size_t ahead_i = next_code_at(&lx, index);
       bool bitfield = false;
       if (code_n > 0 && tok_is(&code[code_n - 1u], ":") && ahead_i != (size_t)-1) {
@@ -2966,15 +3815,31 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         const char *head_now = profile->id == LANG_PASCAL ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
         if (lx.has_pending && indent <= lx.pending.header_indent
             && !(lx.pending.wants_tail && indent == lx.pending.header_indent && is_declarator_tail(line))) {
-          const char *end_mod = profile->id == LANG_PASCAL && indent == lx.pending.header_indent ? pascal_end_modifier(arena, line) : NULL;
-          bool attaches_now = strcmp(head_now, "else") == 0 || strcmp(head_now, "otherwise") == 0 || strcmp(head_now, "catch") == 0;
-          close_empty_pending(&lx, &lx.pending, line->no, end_mod, attaches_now);
-          if (end_mod != NULL) {
-            absorbed = true;
+          if (profile->id == LANG_PASCAL && lx.pending.keep_open
+              && indent == lx.pending.header_indent && pascal_try_section(arena, line)) {
+            /* `try:` then `except:` is an empty protected block. Keep the try open. */
+            Frame body = lx.pending;
+            body.body_indent = lx.pending.header_indent + 4;
+            push_stack(&lx, body);
+            lx.has_pending = false;
+          } else {
+            const char *end_mod = profile->id == LANG_PASCAL && indent == lx.pending.header_indent ? pascal_end_modifier(arena, line) : NULL;
+            bool on_handler = lx.pending.name != NULL && rt_eq_ci(lx.pending.name, strlen(lx.pending.name), "on");
+            bool else_word = strcmp(head_now, "else") == 0 || strcmp(head_now, "otherwise") == 0;
+            bool attaches_now = (else_word || strcmp(head_now, "catch") == 0) && !on_handler;
+            close_empty_pending(&lx, &lx.pending, line->no, end_mod, attaches_now);
+            if (end_mod != NULL) {
+              absorbed = true;
+            }
+            /* `else` at the `on` indent belongs to `except`. A further-out `else` belongs to `if`. */
+            if (on_handler && else_word && indent == lx.pending.header_indent) {
+              no_else_glue = true;
+            } else {
+              last_closed = lx.pending.header_indent;
+              closed++;
+            }
+            lx.has_pending = false;
           }
-          last_closed = lx.pending.header_indent;
-          closed++;
-          lx.has_pending = false;
         }
         while (lx.nstack > 0) {
           Frame *top = &lx.stack[lx.nstack - 1u];
@@ -3023,7 +3888,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
               }
             }
           }
-          lx.nstack--;
+          drop_frame(&lx);
           last_closed = top->header_indent;
           decl_tail = top->wants_tail && is_declarator_tail(line);
           attr_tail = top->closer == CL_RBRACE && top->semi_on_close && is_attribute_line(code, code_n);
@@ -3042,9 +3907,16 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             }
             free(rendered.items);
           } else {
+            bool on_handler;
+            bool else_word;
             word = profile->id == LANG_PASCAL ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
-            attaches = strcmp(word, "else") == 0 || strcmp(word, "otherwise") == 0 || strcmp(word, "catch") == 0;
+            on_handler = top->name != NULL && rt_eq_ci(top->name, strlen(top->name), "on");
+            else_word = strcmp(word, "else") == 0 || strcmp(word, "otherwise") == 0;
+            attaches = (else_word || strcmp(word, "catch") == 0) && !on_handler;
             close_statement(&lx, top, line->no, attaches);
+            if (on_handler && else_word && indent == top->header_indent) {
+              no_else_glue = true;
+            }
           }
           closed++;
         }
@@ -3079,11 +3951,17 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             free(rendered.items);
           } else {
             const char *pending_head = profile->id == LANG_PASCAL ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
-            bool attaches = strcmp(pending_head, "else") == 0 || strcmp(pending_head, "otherwise") == 0 || strcmp(pending_head, "catch") == 0;
+            bool on_handler = lx.pending.name != NULL && rt_eq_ci(lx.pending.name, strlen(lx.pending.name), "on");
+            bool else_word = strcmp(pending_head, "else") == 0 || strcmp(pending_head, "otherwise") == 0;
+            bool attaches = (else_word || strcmp(pending_head, "catch") == 0) && !on_handler;
             close_statement(&lx, &lx.pending, line->no, attaches);
-            last_closed = lx.pending.header_indent;
-            if (closed == 0 && attaches) {
-              closed = 1;
+            if (on_handler && else_word && indent == lx.pending.header_indent) {
+              no_else_glue = true;
+            } else {
+              last_closed = lx.pending.header_indent;
+              if (closed == 0 && attaches) {
+                closed = 1;
+              }
             }
             note_push(&lx.notes, lx.pending.line, arena_printf(arena, "%s has no indented body.", lx.pending.name));
           }
@@ -3150,25 +4028,47 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           || (profile->id != LANG_PASCAL && strcmp(head_word, "finally") == 0) || do_while;
         attaches = closed >= 1 && last_closed == indent;
         glue = code_n > 0 && (code[0].kind == TOK_KEYWORD || profile->id == LANG_PASCAL) && glue_word && attaches && !directive_between && only_trivia
+          && !no_else_glue
           && !(profile->id == LANG_ZIG && lx.nstack > 0 && lx.stack[lx.nstack - 1u].kind == FK_SWITCH && head_word != NULL && strcmp(head_word, "else") == 0)
           && !(profile->id == LANG_KOTLIN && code_has(code, code_n, "->"));
-        if (!glue && directive_between && attaches && glue_word && lx.nout > 0) {
-          const char *glued = text_of_line(arena, &lx.out[lx.nout - 1u]);
-          const char *trim = glued;
-          while (*trim == ' ' || *trim == '\t') {
-            trim++;
-          }
-          if (strcmp(trim, "end;") == 0) {
-            OutSeg seg;
-            lx.nout--;
-            seg.text = arena_cstr(arena, "end");
-            /* Preserve leading spaces of the original end line when they were the whole text minus end;. */
-            if (glued != trim) {
-              seg.text = arena_printf(arena, "%.*send", (int)(trim - glued), glued);
+        if (!no_else_glue && attaches && glue_word && lx.nout > 0) {
+          size_t at = lx.nout;
+          size_t skipped = 0;
+          while (at > 0) {
+            const char *shown = text_of_line(arena, &lx.out[at - 1u]);
+            while (*shown == ' ' || *shown == '\t') {
+              shown++;
             }
-            seg.inserted = true;
-            explode_into(&lx, &seg, 1, line->no);
-            flush_held(&lx);
+            if (!((shown[0] == '{' && shown[1] == '$') || shown[0] == '#')) {
+              break;
+            }
+            skipped++;
+            at--;
+          }
+          /* A directive between the then-statement and `else` is not a statement.
+             Body-indent directives are already flushed, so the semicolon sits
+             on the statement above them. */
+          if ((directive_between || skipped > 0) && at > 0) {
+            const char *glued = text_of_line(arena, &lx.out[at - 1u]);
+            const char *trim = glued;
+            size_t tn;
+            while (*trim == ' ' || *trim == '\t') {
+              trim++;
+            }
+            tn = strlen(trim);
+            while (tn > 0 && (trim[tn - 1u] == ' ' || trim[tn - 1u] == '\t')) {
+              tn--;
+            }
+            if (tn > 0 && trim[tn - 1u] == ';') {
+              OutSeg *seg = arena_alloc(arena, sizeof(OutSeg), sizeof(void *));
+              seg->text = arena_printf(arena, "%.*s%.*s", (int)(trim - glued), glued, (int)(tn - 1u), trim);
+              seg->inserted = true;
+              lx.out[at - 1u].segs = seg;
+              lx.out[at - 1u].nsegs = 1;
+              if (directive_between) {
+                flush_held(&lx);
+              }
+            }
           }
         }
         if (in_dead(&lx)) {
@@ -3206,9 +4106,29 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             prefix[0].inserted = true;
             nprefix = 1;
             lx.nout--;
+          } else if (profile->id == LANG_PASCAL) {
+            /* A dropped then-shell leaves the statement's semicolon in front of else. */
+            size_t tn = strlen(trim);
+            while (tn > 0 && (trim[tn - 1u] == ' ' || trim[tn - 1u] == '\t')) {
+              tn--;
+            }
+            if (tn > 0 && trim[tn - 1u] == ';') {
+              OutLine *last = &lx.out[lx.nout - 1u];
+              int src = last->source_line;
+              OutSeg seg;
+              lx.nout--;
+              seg.text = arena_printf(arena, "%.*s%.*s", (int)(trim - glued), glued, (int)(tn - 1u), trim);
+              seg.inserted = true;
+              explode_into(&lx, &seg, 1, src);
+            }
           }
         }
-        opening_body = frame_now != NULL && frame_now->delayed_begin && !frame_now->body_started && indent > frame_now->header_indent && !pascal_declaration(arena, code, code_n);
+        /* An open `(`, `[`, or hanging initializer is still the declaration.
+           `'none', { 0 }` is not a declaration, but it must not start `begin`. */
+        opening_body = frame_now != NULL && frame_now->delayed_begin && !frame_now->body_started && indent > frame_now->header_indent
+          && !suppressed && !pascal_declaration(arena, code, code_n)
+          && !pascal_uses_open(&lx, index)
+          && !pascal_label_continuation(&lx, index, code, code_n);
         if (opening_body) {
           /* Header trivia before a delayed begin stays outside the inserted begin. */
           LogicalLine *header_tr = rt_malloc_array(lx.nheld + 1u, sizeof(LogicalLine));
@@ -3288,7 +4208,10 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             lx.nheld = 0;
             held_set(&lx, header_tr, nh);
             flush_held(&lx);
-            if (depth > 0 || around > 0) {
+            /* asm under {$ifdef} is not the whole body when {$else} is a statement.
+               An assembler routine's asm is the body, so it must not grow a begin. */
+            if (depth > 0 || (around > 0 && pascal_branch_arms_shelled(&lx, index, around))
+                || (frame_now->assembler && nw == 1 && strcmp(words[0], "asm") == 0)) {
               frame_now->skip_shell = true;
             } else {
               OutSeg seg;
@@ -3350,6 +4273,11 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         if (profile->id == LANG_PASCAL) {
           style_source = pascal_cue_tokens(&lx, index, line, lx.state.paren, &style_n);
           style = pascal_style(arena, style_source, style_n);
+          if (style.open && !style.delayed && style.opener == OP_NONE && style.closer == CL_END
+              && !style.asm_frame && !style.keep_open && lone_begin(style_source, style_n)
+              && begin_closes_unit(&lx, index, indent)) {
+            style.dot = true;
+          }
         } else {
           style_source = code;
           style_n = code_n;
@@ -3375,12 +4303,13 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           colon = code_n > 0 && tok_is(&code[code_n - 1u], ":") ? COL_DROP : COL_KEEP;
         }
         if (profile->id == LANG_PASCAL && style.open && style.colon == COL_BEGIN && !style.delayed && branch_ends_before_body(&lx, index)) {
-          if (single_statement_body(&lx, index, statement_start_indent(&lx, index, line))) {
+          int at = statement_start_indent(&lx, index, line);
+          if (single_statement_body(&lx, index, at) && !include_only_body(&lx, index, at)) {
             style.colon = COL_DROP;
             style.delayed = false;
             style.opener = OP_NONE;
             style.closer = CL_NONE;
-          } else {
+          } else if (!single_statement_body(&lx, index, at)) {
             style.colon = COL_DROP;
             style.delayed = true;
           }
@@ -3409,7 +4338,8 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           term = ";";
         }
         if ((head_text != NULL && (strcmp(head_text, "if") == 0 || strcmp(head_text, "while") == 0 || strcmp(head_text, "for") == 0 || strcmp(head_text, "switch") == 0))
-            && !do_while && code_n > 0 && tok_is(&code[code_n - 1u], ")") && directive_before_next(&lx, index, ahead)) {
+            && !do_while && code_n > 0 && tok_is(&code[code_n - 1u], ")")
+            && !pascal_cue_has_statement(code, code_n) && directive_before_next(&lx, index, ahead)) {
           term = "";
         }
         if (strcmp(term, ",") == 0 && ahead_n > 0 && tok_is(&ahead_code[0], ",")) {
@@ -3468,6 +4398,15 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           if (tail_tok != NULL && tok_is(tail_tok, ";")) {
             term = "";
           }
+          if (line_offside_open(line)) {
+            term = "";
+          }
+          if (strcmp(term, ";") == 0 && pascal_uses_holds_comma(&lx, index, code, code_n)) {
+            term = "";
+          }
+          if (strcmp(term, ";") == 0 && pascal_ifdef_expr_continues(&lx, index, code, code_n)) {
+            term = "";
+          }
           free(words);
         }
         {
@@ -3486,6 +4425,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             memcpy(all + nprefix, rendered.items, rendered.len * sizeof(OutSeg));
           }
           explode_into(&lx, all, na, line->no);
+          note_inline_cond(&lx, line);
           free(all);
           free(rendered.items);
           free(prefix);
@@ -3569,7 +4509,8 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           opened.body_indent = indent;
           opened.semi_on_close = semi_on_close(style_source, style_n, profile);
           opened.value_semi = (profile->id == LANG_ZIG && (zig_value_semi(code, code_n) || (head_text != NULL && strcmp(head_text, "else") == 0 && lx.carry_value_semi)))
-            || (profile->id == LANG_KOTLIN && kotlin_value_semi(code, code_n));
+            || (profile->id == LANG_KOTLIN && kotlin_value_semi(code, code_n))
+            || (profile->id == LANG_JAVA && java_anon_value(code, code_n));
           if (head_text != NULL && strcmp(head_text, "else") == 0) {
             lx.carry_value_semi = false;
           }
@@ -3593,7 +4534,12 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           opened.delayed_begin = style.delayed;
           opened.dot = style.dot;
           opened.asm_frame = style.asm_frame;
+          opened.assembler = pwords != NULL && words_has(pwords, nw, "assembler");
           opened.keep_open = style.keep_open;
+          opened.hides_init = next.hid_init;
+          if (next.hid_init) {
+            opened.comma_child = true;
+          }
           opened.arm = "";
           lx.pending = opened;
           lx.has_pending = true;
@@ -3651,7 +4597,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
     held_set(&lx, inner, ni);
     flush_closing(&lx, &frame);
     held_set(&lx, outer, no);
-    lx.nstack--;
+    drop_frame(&lx);
     close_statement(&lx, &frame, src, false);
     free(inner);
     free(outer);

@@ -2391,6 +2391,7 @@ static Parsed parse_case(Converter *cv, int i) {
   int after;
   Parsed p;
   Str header;
+  const Tok *brace_close = NULL;
   memset(&nodes, 0, sizeof nodes);
   if (colon < 0) {
     const Tok *tok = code_at(cv, i);
@@ -2418,6 +2419,7 @@ static Parsed parse_case(Converter *cv, int i) {
     nodes = vec_concat(cv->arena, &nodes, &lead);
     if (tok_is(close, "}")) {
       after = inner.next + 1;
+      brace_close = close;
       if (close->end > cv->mark) {
         cv->mark = close->end;
       }
@@ -2457,6 +2459,22 @@ static Parsed parse_case(Converter *cv, int i) {
     node->where = WHERE_READY;
     node->kids = nodes;
     p.node = node;
+  }
+  if (brace_close != NULL) {
+    const Tok *trail = comment_on_line_after(cv, brace_close);
+    if (trail != NULL && trail->line == brace_close->line) {
+      Node *group = node_new(cv->arena, NK_GROUP);
+      Node *comment = node_kind_text(cv->arena, NK_COMMENT, str_make(trail->text, trail->len));
+      nodevec_push(cv->arena, &group->kids, p.node);
+      nodevec_push(cv->arena, &group->kids, comment);
+      p.node = group;
+      p.next = after;
+      p.end = trail->end;
+      if (trail->end > cv->mark) {
+        cv->mark = trail->end;
+      }
+      return p;
+    }
   }
   p.next = after;
   p.end = offset_after(cv, after);

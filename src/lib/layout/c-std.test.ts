@@ -204,6 +204,30 @@ int main(void) {
     runGcc(again.code);
   });
 
+  it("keeps a fall-through comment that sits on the closing brace", () => {
+    const host = `#include <stdio.h>
+int main(void) {
+  int n = 1;
+  switch (n) {
+    case 1: {
+      n = 2;
+    } /* FALLTHROUGH */
+    case 2:
+      puts("ok");
+      break;
+    default:
+      return 1;
+  }
+  return 0;
+}
+`;
+    const spaced = toSpaced(host, "c");
+    assert.match(spaced.code, /\/\* FALLTHROUGH \*\//);
+    const again = layoutSource(spaced.code, "c");
+    assert.match(again.code, /\}\s*\n\s*\/\* FALLTHROUGH \*\/\s*\n\s*case 2:/);
+    runGcc(again.code, ["-Wimplicit-fallthrough", "-Werror"]);
+  });
+
   it("does not semicolon a do-while condition that continues", () => {
     const host = `#include <stdio.h>
 static int busy(int rc) {

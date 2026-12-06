@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -77,6 +77,38 @@ int main(void):
     assert.equal(emitted.status, 0, emitted.stderr);
     assert.match(emitted.stdout, /int main\(int argc, char \*\*argv\) \{/);
     assert.doesNotMatch(emitted.stdout, /#line/);
+  });
+
+  it("emits spaced Pascal that still uses a host extension", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "offside-cli-"));
+    const file = path.join(dir, "demo.pas");
+    const map = path.join(dir, "demo.map");
+    writeFileSync(
+      file,
+      `program Demo:
+
+    function Sign(N: Integer): Integer:
+        if N < 0 then:
+            Sign := -1
+        else:
+            Sign := 1
+
+    if Sign(2) <> 1 then Halt(1)
+    WriteLn('ok')
+`,
+    );
+    const refused = offside(["emit", file]);
+    assert.equal(refused.status, 2);
+    assert.match(refused.stderr, /host source/);
+    const emitted = offside(["emit", "--spaced", "--plain", "--map", map, file]);
+    assert.equal(emitted.status, 0, emitted.stderr);
+    assert.match(emitted.stdout, /begin/);
+    assert.match(emitted.stdout, /end\./);
+    const pairs = readFileSync(map, "utf8").trim().split("\n");
+    assert.ok(pairs.length > 3);
+    assert.match(pairs[0], /^1 \d+$/);
+    const spacedFlag = parseArgs(["space", "--spaced", file]);
+    assert.equal(spacedFlag.ok, false);
   });
 
   it("runs spaced Java and JavaScript", () => {

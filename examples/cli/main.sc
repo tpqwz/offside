@@ -27,13 +27,13 @@
 #define DIR_SEP '/'
 #endif
 
-#define VERSION "0.1.0-alpha.2"
+#define VERSION "0.3.0"
 
 static const char HELP[] =
   "offside " VERSION "\n"
   "\n"
   "offside run <file> [program args] [-- <compiler args>] [-- <program args>]\n"
-  "offside emit <file> [--plain]\n"
+  "offside emit <file> [--plain] [--spaced] [--map <file>]\n"
   "offside space <file>\n"
   "\n"
   "  .sc .sjava .sjs .spas .szig .skt    spaced source\n"
@@ -48,6 +48,8 @@ static const char HELP[] =
   "  offside run demo.skt\n"
   "\n"
   "  --lang c|java|javascript|pascal|zig|kotlin   ignore the extension\n"
+  "  --spaced                   host extension, spaced dialect (emit and run)\n"
+  "  --map <file>               write \"host-line spaced-line\" pairs (emit)\n"
   "  --cc <compiler>            C compiler, else tcc or cc\n"
   "  --keep                     leave the host file on disk\n"
   "  --plain                    emit host code without #line\n"
@@ -96,8 +98,10 @@ typedef struct Plan:
     const char *file
     const char *lang
     const char *cc
+    const char *map_path
     bool keep
     bool plain
+    bool spaced
     bool verbose
     ArgList cc_flags
     ArgList program_args
@@ -529,6 +533,24 @@ static const char *output_path(const ArgList *flags):
             return flags->items[i] + 2
     return NULL
 
+static int write_line_map(const char *path, const int *map, size_t nmap):
+    FILE *fp
+    size_t i
+    fp = fopen(path, "wb")
+    if (fp == NULL):
+        fprintf(stderr, "%s: %s\n", path, strerror(errno))
+        return 1
+    for (i = 1; i < nmap; i++):
+        int src = (map != NULL && map[i] != 0) ? map[i] : (int)i
+        if (fprintf(fp, "%zu %d\n", i, src) < 0):
+            fprintf(stderr, "%s: %s\n", path, strerror(errno))
+            fclose(fp)
+            return 1
+    if (fclose(fp) != 0):
+        fprintf(stderr, "%s: %s\n", path, strerror(errno))
+        return 1
+    return 0
+
 static int write_text(const char *path, const char *text):
     FILE *fp = fopen(path, "wb")
     size_t n
@@ -903,6 +925,15 @@ static int parse_plan(int argc, char **argv, Plan *plan, const char **error):
             if (strcmp(argv[i], "--plain") == 0):
                 plan->plain = true
                 continue
+            if (strcmp(argv[i], "--spaced") == 0):
+                plan->spaced = true
+                continue
+            if (strcmp(argv[i], "--map") == 0):
+                if (i + 1 >= argc):
+                    *error = "--map needs a file path."
+                    return 2
+                plan->map_path = argv[++i]
+                continue
             if (strcmp(argv[i], "--verbose") == 0 || strcmp(argv[i], "-v") == 0):
                 plan->verbose = true
                 continue
@@ -931,6 +962,12 @@ static int parse_plan(int argc, char **argv, Plan *plan, const char **error):
             args_push(&plan->program_args, argv[i])
     if (plan->file == NULL):
         *error = "Missing a source file."
+        return 2
+    if (plan->spaced && command == CMD_SPACE):
+        *error = "--spaced is for emit and run."
+        return 2
+    if (plan->map_path != NULL && command != CMD_EMIT):
+        *error = "--map belongs on emit."
         return 2
     if ((command == CMD_EMIT || command == CMD_SPACE) && (plan->cc_flags.len > 0 || plan->program_args.len > 0)):
         *error = "flags"
@@ -982,6 +1019,8 @@ static int execute(Plan *plan):
         fprintf(stderr, "%s\n", read_error == NULL ? "cannot read file" : read_error)
         arena_free(scratch)
         return 1
+    if (plan->spaced):
+        kind.host = false
     if (verbose):
         fprintf(stderr, "offside: %s %s %s %s\n", command_name(plan->command), lang_name(kind.lang),
             kind.host ? "host" : "spaced", plan->file)
@@ -1011,7 +1050,12 @@ static int execute(Plan *plan):
     if (plan->command == CMD_EMIT):
         HostFile host
         render_host(laid.arena, &laid, plan->file, !plan->plain, &host)
-        fputs(host.code, stdout)
+        if (plan->map_path != NULL && write_line_map(plan->map_path, host.line_map, host.nmap) != 0):
+            result_free(&laid)
+            free(source)
+            arena_free(scratch)
+            return 1
+        fputs(host.code == NULL ? "" : host.code, stdout)
         result_free(&laid)
         free(source)
         arena_free(scratch)

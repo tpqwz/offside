@@ -316,4 +316,11 @@ int main(void) {
     assert.equal(brace?.sourceLine, 1);
     assert.equal(lines.at(-1)?.segments[0]?.text, "}");
   });
+
+  it("counts newlines inside a token when mapping a later line", () => {
+    const source = "program P:\n    { note\n      that spans\n      lines }\n    X := 1\n";
+    const { lines } = layoutSource(source, "pascal");
+    const assign = lines.find((line) => line.segments.some((seg) => seg.text.includes("X")));
+    assert.equal(assign?.sourceLine, 5);
+  });
 });

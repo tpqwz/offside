@@ -159,12 +159,14 @@ class Converter {
     this.mark = Math.max(this.mark, glued && glued.start < (this.code[colon + 1]?.start ?? Infinity) ? glued.end : colonTok.end);
     const nodes: Node[] = [];
     let after = colon + 1;
+    let braceClose: Tok | undefined;
     if (this.code[after]?.text === "{") {
       nodes.push(...this.leadIn(after));
       const inner = this.parseSeq(after + 1, true);
       const close = this.code[inner.next];
       if (close?.text === "}") {
         after = inner.next + 1;
+        braceClose = close;
         this.mark = Math.max(this.mark, close.end);
       } else after = inner.next;
       nodes.push({ type: "keep", body: inner.nodes });
@@ -179,8 +181,18 @@ class Converter {
       this.mark = Math.max(this.mark, one.end);
       after = one.next;
     }
+    const colonNode: Node = { type: "colon", header, where: "ready", body: nodes };
+    const trail = braceClose ? this.commentOnLineAfter(braceClose) : undefined;
+    if (trail && braceClose && trail.line === braceClose.line) {
+      this.mark = Math.max(this.mark, trail.end);
+      return {
+        node: { type: "group", nodes: [colonNode, { type: "comment", text: trail.text }] },
+        next: after,
+        end: trail.end,
+      };
+    }
     return {
-      node: { type: "colon", header, where: "ready", body: nodes },
+      node: colonNode,
       next: after,
       end: this.offsetAfter(after),
     };
