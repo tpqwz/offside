@@ -1,6 +1,6 @@
+import type { BraceRole, HostView, SpacedHooks } from "./hooks.ts";
 import { lex } from "./lex.ts";
 import { PROFILES } from "./languages.ts";
-import { toPascalSpaced } from "./pascal.ts";
 import type { LangId, LayoutNote, Profile, Tok } from "./types.ts";
 
 const CONTROL = new Set(["if", "while", "for", "switch", "catch", "synchronized"]);
@@ -11,15 +11,6 @@ const KR_DECL = new Set([
   "struct", "union", "enum", "inline", "_Bool", "_Complex", "_Imaginary",
 ]);
 const HEADER_WORD = /\b(else|do|struct|union|enum|class|interface|record|try|finally)\b/;
-const KOTLIN_HEADER = new Set(["fun", "class", "interface", "object", "init", "constructor", "companion"]);
-const KOTLIN_BREAK = new Set([
-  "fun", "class", "interface", "object", "val", "var", "init", "constructor", "companion",
-  "typealias", "if", "for", "while", "do", "try", "when", "return", "throw", "else", "catch", "finally",
-]);
-const KOTLIN_HANG = new Set([
-  "=", ".", "?.", "?:", "+", "-", "*", "/", "%", "&&", "||", ",", "->", "=>", "(", "[", "{", ":", "?", "!",
-  "==", "!=", "<", ">", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "in", "is", "!in", "!is", "to", "by", "::",
-]);
 
 type Node =
   | { type: "text"; text: string; nest?: boolean }
@@ -44,15 +35,16 @@ interface Parsed {
  * expressions, and bare blocks keep their braces.
  */
 export function toSpaced(source: string, lang: LangId): { code: string; notes: LayoutNote[] } {
-  if (lang === "pascal") return toPascalSpaced(source);
   const profile = PROFILES[lang];
+  const convert = profile.hooks.spaced.convert;
+  if (convert) return convert(source);
   const normalized = source.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  return new Converter(normalized, lang, profile).run();
+  return new Converter(normalized, profile).run();
 }
 
-class Converter {
+class Converter implements HostView {
   readonly source: string;
-  readonly lang: LangId;
+  readonly hooks: SpacedHooks;
   readonly code: Tok[];
   readonly notes: LayoutNote[];
   readonly tokens: Tok[];
@@ -60,9 +52,9 @@ class Converter {
   /** Next token to consider in {@link pullTrivia}. Mark only moves forward. */
   private triviaAt = 0;
 
-  constructor(source: string, lang: LangId, profile: Profile) {
+  constructor(source: string, profile: Profile) {
     this.source = source;
-    this.lang = lang;
+    this.hooks = profile.hooks.spaced;
     const lexed = lex(source, profile);
     this.notes = lexed.notes;
     this.tokens = lexed.tokens;
@@ -112,21 +104,13 @@ class Converter {
   parseStmt(i: number): Parsed {
     const tok = this.code[i];
     if (!tok) return { node: { type: "text", text: "" }, next: i, end: this.mark };
-    if (tok.text === "case" || tok.text === "default") return this.parseCase(i);
-    if (this.isLabel(i)) return this.parseLabel(i);
-    if (CONTROL.has(tok.text)) {
-      if (this.lang === "zig") return this.parseGeneral(i);
-      return this.parseControl(i);
-    }
+    if (this.isCase(i)) return this.parseCase(i);
+    if (this.hooks.label(this.code, i)) return this.parseLabel(i);
+    if (this.hooks.general?.(this.code, i)) return this.parseGeneral(i);
+    if (CONTROL.has(tok.text)) return this.parseControl(i);
     if (tok.text === "do") return this.parseDo(i);
-    if (tok.text === "try") {
-      if (this.lang === "zig") return this.parseGeneral(i);
-      return this.parseTry(i);
-    }
-    if (tok.text === "else") {
-      if (this.lang === "zig" || (this.lang === "kotlin" && this.code[i + 1]?.text === "->")) return this.parseGeneral(i);
-      return this.parseElse(i);
-    }
+    if (tok.text === "try") return this.parseTry(i);
+    if (tok.text === "else") return this.parseElse(i);
     if (tok.text === "finally") return this.parseFinally(i);
     if (tok.text === ";") {
       const prev = this.code[i - 1];
@@ -137,6 +121,11 @@ class Converter {
     }
     if (tok.text === "{") return this.parseOpenBrace(i);
     return this.parseGeneral(i);
+  }
+
+  isCase(i: number): boolean {
+    const text = this.code[i]?.text;
+    return (text === "case" || text === "default") && !this.hooks.notCase?.(this.code, i);
   }
 
   parseLabel(i: number): Parsed {
@@ -173,7 +162,7 @@ class Converter {
     }
     while (after < this.code.length) {
       const tok = this.code[after];
-      if (!tok || tok.text === "}" || tok.text === "case" || tok.text === "default") break;
+      if (!tok || tok.text === "}" || this.isCase(after)) break;
       nodes.push(...this.pullTrivia(tok.start));
       const one = this.parseStmt(after);
       if (one.next <= after) break;
@@ -377,13 +366,12 @@ class Converter {
       const tok = this.code[j];
       if (!tok) break;
       if (tok.text === "}" && paren === 0 && bracket === 0) break;
-      if ((tok.text === "case" || tok.text === "default") && paren === 0 && bracket === 0 && j > i) break;
+      if (paren === 0 && bracket === 0 && j > i && this.isCase(j)) break;
       /* A statement macro such as IOTRACE(A) carries its own semicolon. The
          next if/for/while is a new statement; absorbing its brace turns the
          macro into a header and drops the body out of the block. */
       if (
-        this.lang !== "zig" &&
-        this.lang !== "kotlin" &&
+        this.hooks.controlBreaks &&
         j > i &&
         paren === 0 &&
         bracket === 0 &&
@@ -391,7 +379,7 @@ class Converter {
       ) {
         break;
       }
-      if (this.lang === "kotlin" && j > i && paren === 0 && bracket === 0 && this.kotlinLineBreak(j, i)) {
+      if (j > i && paren === 0 && bracket === 0 && this.hooks.lineBreak?.(this, j, i)) {
         break;
       }
 
@@ -403,7 +391,7 @@ class Converter {
         }
       }
 
-      if (this.lang === "c" && tok.text === "{" && this.code[j - 1]?.text === "(") {
+      if (this.hooks.statementExpr && tok.text === "{" && this.code[j - 1]?.text === "(") {
         pushText(j - 2);
         const open = tok;
         this.mark = Math.max(this.mark, open.end);
@@ -440,7 +428,7 @@ class Converter {
       else if (tok.text === "=" && paren === 0 && bracket === 0) sawEq = true;
       else if (tok.text === "{" && paren === 0 && bracket === 0) {
         const role = this.braceRole(j);
-        const krBody = this.lang !== "zig" && this.lang !== "kotlin" && !sawEq && fnClose >= 0 && j > fnClose + 1 && this.krBody(fnClose, j);
+        const krBody = this.hooks.krBody && !sawEq && fnClose >= 0 && j > fnClose + 1 && this.krBody(fnClose, j);
         if (role === "colon" || krBody) {
           if (items.length === 0) return this.finishColon(i, j);
           const colon = this.finishColon(i, j);
@@ -457,18 +445,18 @@ class Converter {
         }
         j = close + 1;
         continue;
-      } else if (this.lang === "zig" && tok.text === "," && paren === 0 && bracket === 0 && !inPayload && this.zigCommaEnds(j)) {
+      } else if (this.hooks.commaEnds && tok.text === "," && paren === 0 && bracket === 0 && !inPayload && this.hooks.commaEnds(this, j)) {
         pushText(j);
         const nodes = this.mixNodes(items);
         const node = nodes.length === 1 ? nodes[0]! : { type: "group" as const, nodes };
         return { node, next: j + 1, end: this.offsetAfter(j + 1) };
       } else if (tok.text === ";" && paren === 0 && bracket === 0) {
-        if (this.lang !== "kotlin" && !sawEq && fnClose >= 0 && j > fnClose + 1 && this.krDecl(fnClose, j) && this.krContinues(j)) {
+        if (this.hooks.krDecl && !sawEq && fnClose >= 0 && j > fnClose + 1 && this.krDecl(fnClose, j) && this.krContinues(j)) {
           j++;
           continue;
         }
         pushText(j - 1);
-        if (this.lang === "kotlin" && this.kotlinEnumSemi(j)) {
+        if (this.hooks.keepSemi?.(this, j)) {
           const kept = items[items.length - 1];
           if (kept && kept.kind === "text") kept.text = `${kept.text.replace(/\s+$/, "")};`;
           else items.push({ kind: "text", text: ";" });
@@ -498,10 +486,8 @@ class Converter {
       return { node: { type: "text", text: this.stripSemis(start, brace) }, next: brace + 1, end: this.offsetAfter(brace + 1) };
     }
     const headerRaw = this.headerText(start, brace);
-    const header = this.lang === "zig" ? headerRaw.replace(/:[ \t]*$/, "") : headerRaw;
-    const prevBrace = this.code[brace - 1];
-    const isEnum =
-      this.hasKeyword(start, brace, "enum") || (this.lang === "zig" && prevBrace?.text === "error");
+    const header = this.hooks.header ? this.hooks.header(headerRaw) : headerRaw;
+    const isEnum = this.hooks.enumBody ? this.hooks.enumBody(this, start, brace) : this.hasKeyword(start, brace, "enum");
     const lead = this.leadIn(brace);
     let body: Node[] = [];
     const list = isEnum && this.listBody(brace, close);
@@ -511,9 +497,8 @@ class Converter {
       body = [...lead, ...this.parseSeq(brace + 1, true).nodes];
     }
     let next = close + 1;
-    if (this.lang === "zig" && this.code[next]?.text === ",") next++;
-    if (this.lang === "kotlin" && this.kotlinEnumConstant(brace) && this.code[next]?.text === ",") next++;
-    const aggregate = this.lang === "c" && this.hasAggregate(start, brace);
+    if (this.hooks.dropAfter?.(this, start, brace, this.code[next])) next++;
+    const aggregate = this.hooks.aggregate?.(this, start, brace) ?? false;
     let tail = "";
     if (aggregate && this.code[next] && this.code[next]!.text !== ";" && this.code[next]!.text !== "}") {
       const semi = this.scanSemi(next);
@@ -576,7 +561,7 @@ class Converter {
         nest++;
       } else if (tok.text === "}" && nest > 0) nest--;
       else if (paren === 0 && bracket === 0 && nest === 0 && tok.kind === "keyword" && tok.text === "fn") return false;
-      else if (this.lang === "kotlin" && paren === 0 && bracket === 0 && nest === 0 && tok.text === ";" && this.code[k + 1]?.kind === "keyword") {
+      else if (paren === 0 && bracket === 0 && nest === 0 && this.hooks.listBreak?.(this, k)) {
         return false;
       }
     }
@@ -688,12 +673,9 @@ class Converter {
     return nodes;
   }
 
-  braceRole(index: number): "init" | "expr" | "colon" | "keep" {
-    if (this.lang === "zig") {
-      const zig = this.zigBrace(index);
-      if (zig) return zig;
-    }
-    if (this.lang === "kotlin") return this.kotlinBrace(index);
+  braceRole(index: number): BraceRole {
+    const role = this.hooks.brace?.(this, index);
+    if (role) return role;
     const prev = this.code[index - 1];
     if (!prev) return "keep";
     if (prev.text === "=" || prev.text === "," || prev.text === "{") return "init";
@@ -715,246 +697,6 @@ class Converter {
     }
     if (this.looksLikeAggregate(index)) return "colon";
     return "keep";
-  }
-
-  kotlinBrace(index: number): "init" | "expr" | "colon" | "keep" {
-    const prev = this.code[index - 1];
-    if (!prev) return "keep";
-    if (prev.text === "=" || prev.text === "," || prev.text === "{") return "init";
-    if (prev.text === "->") return "colon";
-    if ((prev.kind === "ident" || prev.text === ")") && this.kotlinEnumConstant(index)) return "colon";
-    if (prev.text === ")") {
-      const open = this.matchBack(index - 1, ")", "(");
-      const before = open > 0 ? this.code[open - 1] : undefined;
-      const call = before?.text ?? "";
-      if (call === "when") return "colon";
-      if (["if", "for", "while"].includes(call) && this.kotlinStmtHead(open)) return "colon";
-      if (call === "fun" || call === "constructor" || this.kotlinSees(open, KOTLIN_HEADER)) return "colon";
-      return "keep";
-    }
-    if (["else", "do", "finally", "init", "object", "class", "interface", "fun", "when"].includes(prev.text)) return "colon";
-    if (prev.text === "try") return this.kotlinStmtHead(index) ? "colon" : "keep";
-    if (this.kotlinSees(index, KOTLIN_HEADER)) return "colon";
-    return "keep";
-  }
-
-  /** `{` after an enum constant (`RED { ... }` or `RED(1) { ... }`), not a trailing lambda. */
-  kotlinEnumConstant(index: number): boolean {
-    const prev = this.code[index - 1];
-    if (!prev || (prev.kind !== "ident" && prev.text !== ")")) return false;
-    let paren = 0;
-    let bracket = 0;
-    let nest = 0;
-    for (let k = index - 1; k >= 0; k--) {
-      const tok = this.code[k];
-      if (!tok) continue;
-      if (tok.text === ")") paren++;
-      else if (tok.text === "(") {
-        if (paren === 0) return false;
-        paren--;
-      } else if (tok.text === "]") bracket++;
-      else if (tok.text === "[") {
-        if (bracket === 0) return false;
-        bracket--;
-      } else if (tok.text === "}") nest++;
-      else if (tok.text === "{") {
-        if (nest > 0) {
-          nest--;
-          continue;
-        }
-        if (paren !== 0 || bracket !== 0) return false;
-        return this.enumHeaderBefore(k);
-      } else if (paren === 0 && bracket === 0 && nest === 0) {
-        if (
-          tok.text === "," ||
-          tok.text === "." ||
-          tok.text === ":" ||
-          tok.text === "@" ||
-          tok.text === "?" ||
-          tok.kind === "ident" ||
-          tok.kind === "number" ||
-          tok.kind === "string"
-        ) {
-          continue;
-        }
-        return false;
-      }
-    }
-    return false;
-  }
-
-  /** The `{` at `brace` opens an enum body (`enum class Color {`). */
-  enumHeaderBefore(brace: number): boolean {
-    let paren = 0;
-    for (let k = brace - 1; k >= 0; k--) {
-      const tok = this.code[k];
-      if (!tok) continue;
-      if (tok.text === ")") paren++;
-      else if (tok.text === "(") {
-        if (paren === 0) return false;
-        paren--;
-      } else if (paren === 0) {
-        if (tok.text === "{" || tok.text === "}" || tok.text === ";") return false;
-        if (tok.kind === "keyword" && tok.text === "enum") return true;
-      }
-    }
-    return false;
-  }
-
-  /** True when a header word sits before this brace. Parameter lists do not hide `fun`. Stops at `=`, `;`, `{`, or `}`. */
-  kotlinSees(from: number, words: ReadonlySet<string>): boolean {
-    let paren = 0;
-    let bracket = 0;
-    for (let k = from - 1; k >= 0; k--) {
-      const tok = this.code[k];
-      if (!tok) continue;
-      if (tok.text === ")") paren++;
-      else if (tok.text === "(") {
-        if (paren === 0) continue;
-        paren--;
-      } else if (tok.text === "]") bracket++;
-      else if (tok.text === "[") {
-        if (bracket === 0) continue;
-        bracket--;
-      } else if (paren === 0 && bracket === 0) {
-        if (tok.text === "=" || tok.text === ";" || tok.text === "{" || tok.text === "}" || tok.text === "." || tok.text === "?.") return false;
-        if (tok.kind === "keyword" && words.has(tok.text)) return true;
-      }
-    }
-    return false;
-  }
-
-  /** The keyword before `(` (or before `{` for `try`) starts a statement, not `val x = if`. */
-  kotlinStmtHead(open: number): boolean {
-    let paren = 0;
-    let bracket = 0;
-    for (let k = open - 2; k >= 0; k--) {
-      const tok = this.code[k];
-      if (!tok) continue;
-      if (tok.text === ")") paren++;
-      else if (tok.text === "(") {
-        if (paren === 0) return false;
-        paren--;
-      } else if (tok.text === "]") bracket++;
-      else if (tok.text === "[") {
-        if (bracket === 0) return false;
-        bracket--;
-      } else if (paren === 0 && bracket === 0) {
-        if (tok.text === "@") continue;
-        if (tok.text === ";" || tok.text === "{" || tok.text === "}") return true;
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /** A newline ends a Kotlin statement when the next line starts a new one and the previous token does not hang. */
-  kotlinLineBreak(j: number, start: number): boolean {
-    const tok = this.code[j];
-    const prev = this.code[j - 1];
-    if (!tok || !prev) return false;
-    if (tok.line <= prev.line) return false;
-    /* An annotation at this column belongs to the next declaration.
-       A deeper one (`class Foo` / `@Ann` / `constructor`) stays with the header. */
-    if (tok.text === "@") {
-      const head = this.code[start];
-      if (!head || tok.col > head.col) return false;
-      return !KOTLIN_HANG.has(prev.text);
-    }
-    if (!KOTLIN_BREAK.has(tok.text)) return false;
-    if ((tok.text === "catch" || tok.text === "finally" || tok.text === "else") && prev.text === "}") return false;
-    return !KOTLIN_HANG.has(prev.text);
-  }
-
-  /** Keep the semicolon that ends a Kotlin enum entry list (`BLUE; fun paint`). */
-  kotlinEnumSemi(semi: number): boolean {
-    const prev = this.code[semi - 1];
-    const next = this.code[semi + 1];
-    if (!prev || !next) return false;
-    if (!(prev.kind === "ident" || prev.text === ")" || prev.text === "}")) return false;
-    return (
-      next.kind === "keyword" &&
-      ["fun", "val", "var", "class", "init", "companion", "constructor", "object", "override", "const"].includes(next.text)
-    );
-  }
-
-  zigBrace(index: number): "init" | "expr" | "colon" | "keep" | null {
-    const prev = this.code[index - 1];
-    if (!prev) return "keep";
-    if (prev.text === "=" || prev.text === "," || prev.text === "{" || prev.text === ".") return "init";
-    if (prev.text === "=>" || prev.text === "|" || prev.text === ")") return "colon";
-    if (prev.text === ":" && this.code[index - 2]?.kind === "ident") return "colon";
-    if (prev.text === "}" && (this.sawKeyword(index, "fn") || this.sawKeyword(index, "test"))) return "colon";
-    if (["else", "orelse", "catch", "struct", "enum", "union", "opaque", "error", "comptime", "defer", "errdefer"].includes(prev.text)) {
-      if (["struct", "enum", "union", "opaque", "error"].includes(prev.text) && this.containerBraceIsInline(index)) return "keep";
-      return "colon";
-    }
-    if (prev.kind === "string") return "colon";
-    if (prev.kind === "ident" || prev.kind === "keyword") {
-      if (this.sawKeyword(index, "fn") || this.sawKeyword(index, "test")) return "colon";
-      return "init";
-    }
-    return null;
-  }
-
-  /** A `{` after struct/enum/union/opaque/error is a type (`error{E}!T`) when the statement continues past the matching `}`. */
-  containerBraceIsInline(brace: number): boolean {
-    const close = this.match(brace, "{", "}");
-    if (close < 0) return false;
-    const next = this.code[close + 1];
-    if (!next) return false;
-    if (next.text === ";" || next.text === ",") return false;
-    // `} align(4);` is the container's suffix, not a type that continues.
-    if (next.text === "align" || next.text === "addrspace" || next.text === "linksection" || next.text === "callconv") return false;
-    return true;
-  }
-
-  /** A comma ends a Zig statement unless it sits in a same-line switch item (`0, 1 =>`). */
-  zigCommaEnds(comma: number): boolean {
-    const here = this.code[comma];
-    if (!here) return true;
-    let paren = 0;
-    let bracket = 0;
-    for (let k = comma + 1; k < this.code.length; k++) {
-      const tok = this.code[k];
-      if (!tok || tok.line !== here.line) return true;
-      if (tok.text === "(") paren++;
-      else if (tok.text === ")") {
-        if (paren === 0) return true;
-        paren--;
-      } else if (tok.text === "[") bracket++;
-      else if (tok.text === "]") {
-        if (bracket === 0) return true;
-        bracket--;
-      } else if (paren === 0 && bracket === 0 && tok.text === "=>") return false;
-      else if (paren === 0 && bracket === 0 && (tok.text === ";" || tok.text === "{" || tok.text === "}")) return true;
-    }
-    return true;
-  }
-
-  sawKeyword(brace: number, word: string): boolean {
-    let paren = 0;
-    let bracket = 0;
-    let nest = 0;
-    for (let k = brace - 1; k >= 0; k--) {
-      const tok = this.code[k];
-      if (!tok) continue;
-      if (tok.text === ")") paren++;
-      else if (tok.text === "(") {
-        if (paren === 0) return false;
-        paren--;
-      } else if (tok.text === "}") nest++;
-      else if (tok.text === "{") {
-        if (nest === 0) return false;
-        nest--;
-      } else if (tok.text === "]") bracket++;
-      else if (tok.text === "[") {
-        if (bracket === 0) return false;
-        bracket--;
-      } else if (paren === 0 && bracket === 0 && nest === 0 && tok.text === ";") return false;
-      else if (paren === 0 && bracket === 0 && nest === 0 && tok.kind === "keyword" && tok.text === word) return true;
-    }
-    return false;
   }
 
   looksLikeAggregate(brace: number): boolean {
@@ -1075,18 +817,11 @@ class Converter {
   }
 
   colonWhere(brace: number, header: string): "inline" | "own" {
-    if (this.lang === "zig" || this.lang === "kotlin") return "inline";
+    if (this.hooks.inlineColon) return "inline";
     const prev = this.code[brace - 1];
     if (prev && (prev.text === ")" || prev.text === "=>")) return "inline";
     const last = header.split("\n").pop() ?? "";
     return HEADER_WORD.test(last) ? "inline" : "own";
-  }
-
-  isLabel(i: number): boolean {
-    const tok = this.code[i];
-    const colon = this.code[i + 1];
-    if (this.lang === "zig" || this.lang === "kotlin") return false;
-    return !!tok && tok.kind === "ident" && colon?.text === ":";
   }
 
   findCaseColon(i: number): number {

@@ -1,3 +1,5 @@
+import type { Hooks } from "./hooks.ts";
+
 export type LangId = "c" | "java" | "javascript" | "pascal" | "zig" | "kotlin";
 
 export type TokenKind =
@@ -75,4 +77,6 @@ export interface Profile {
     transparent: string;
   };
   examples: Example[];
+  /** What this language does differently from the shared engine. */
+  hooks: Hooks;
 }

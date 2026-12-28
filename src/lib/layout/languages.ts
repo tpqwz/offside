@@ -1,3 +1,10 @@
+import type { Hooks } from "./hooks.ts";
+import { C_HOOKS } from "./langs/c.ts";
+import { JAVA_HOOKS } from "./langs/java.ts";
+import { JAVASCRIPT_HOOKS } from "./langs/javascript.ts";
+import { KOTLIN_HOOKS } from "./langs/kotlin.ts";
+import { PASCAL_HOOKS } from "./langs/pascal.ts";
+import { ZIG_HOOKS } from "./langs/zig.ts";
 import type { LangId, Profile } from "./types.ts";
 
 const C_KEYWORDS = [
@@ -297,6 +304,7 @@ function profile(
   flags: { preprocessor: boolean; templates: boolean; regex: boolean; semiClose: string[] },
   policy: Profile["policy"],
   examples: Profile["examples"],
+  hooks: Hooks,
 ): Profile {
   return {
     id,
@@ -309,6 +317,7 @@ function profile(
     semiClose: new Set(flags.semiClose),
     policy,
     examples,
+    hooks,
   };
 }
 
@@ -329,6 +338,7 @@ export const PROFILES: Record<LangId, Profile> = {
       { id: "program", label: "Program", source: C_PROGRAM },
       { id: "edges", label: "Edges", source: C_EDGES },
     ],
+    C_HOOKS,
   ),
   java: profile(
     "java",
@@ -346,6 +356,7 @@ export const PROFILES: Record<LangId, Profile> = {
       { id: "program", label: "Program", source: JAVA_PROGRAM },
       { id: "edges", label: "Edges", source: JAVA_EDGES },
     ],
+    JAVA_HOOKS,
   ),
   javascript: profile(
     "javascript",
@@ -363,6 +374,7 @@ export const PROFILES: Record<LangId, Profile> = {
       { id: "program", label: "Program", source: JS_PROGRAM },
       { id: "edges", label: "Edges", source: JS_EDGES },
     ],
+    JAVASCRIPT_HOOKS,
   ),
   pascal: profile(
     "pascal",
@@ -380,6 +392,7 @@ export const PROFILES: Record<LangId, Profile> = {
       { id: "program", label: "Program", source: PASCAL_PROGRAM },
       { id: "unit", label: "Unit", source: PASCAL_UNIT },
     ],
+    PASCAL_HOOKS,
   ),
   zig: profile(
     "zig",
@@ -397,6 +410,7 @@ export const PROFILES: Record<LangId, Profile> = {
       { id: "program", label: "Program", source: ZIG_PROGRAM },
       { id: "edges", label: "Edges", source: ZIG_EDGES },
     ],
+    ZIG_HOOKS,
   ),
   kotlin: profile(
     "kotlin",
@@ -414,6 +428,7 @@ export const PROFILES: Record<LangId, Profile> = {
       { id: "program", label: "Program", source: KOTLIN_PROGRAM },
       { id: "edges", label: "Edges", source: KOTLIN_EDGES },
     ],
+    KOTLIN_HOOKS,
   ),
 };
 

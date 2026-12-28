@@ -1,3 +1,5 @@
+import type { BraceKind, FrameKind, FrameShape, LayoutHooks, LineView } from "./hooks.ts";
+import { DECL_START } from "./langs/base.ts";
 import { lex } from "./lex.ts";
 import { MODIFIER } from "./pascal.ts";
 import { PROFILES } from "./languages.ts";
@@ -144,7 +146,7 @@ interface Frame {
   /** Zig: this block is a switch prong, so it closes with `},`. */
   commaChild: boolean;
   name: string;
-  kind: "enum" | "struct" | "union" | "block" | "opaque" | "error" | "switch";
+  kind: FrameKind;
   wantsTail: boolean;
   line: number;
   opener: "{" | "begin" | "none";
@@ -164,8 +166,8 @@ interface Frame {
   skipShell: boolean;
   /** `procedure ...; assembler` — the body is `asm`, not an inserted `begin`. */
   assembler: boolean;
-  /** Kotlin enum constant with a class body. Closes with `},` or `};`. */
-  kotlinEnumConst?: boolean;
+  /** An enum constant with a class body. Closes with `},` or `};`. */
+  enumConst?: boolean;
   /** A JavaScript method inside an object literal. Its body is not another field. */
   hidesInit?: boolean;
 }
@@ -317,39 +319,6 @@ function aggregateInfo(tokens: Tok[]): { kind: Frame["kind"]; wantsTail: boolean
   return { kind, wantsTail: true };
 }
 
-const HEADER_KEYWORDS = new Set([
-  "else", "do", "struct", "union", "enum", "class", "interface", "record", "try", "finally",
-]);
-
-const KOTLIN_OPEN = new Set([
-  "fun", "class", "interface", "object", "when", "if", "else", "for", "while", "do",
-  "try", "catch", "finally", "init", "constructor", "companion", "where",
-]);
-
-function opensBlock(code: Tok[], blockColon: boolean, labelColon: boolean, lang: LangId): boolean {
-  if (!blockColon) return false;
-  if (lang === "zig") return true;
-  const first = code[0];
-  if (first && (first.text === "case" || first.text === "default")) return false;
-  if (code.length === 2 && code[0]?.kind === "ident" && code[1]?.text === ":") return false;
-  if (code.length === 1 && code[0]?.text === ":") return !labelColon;
-  if (lang === "kotlin") {
-    const prev = code[code.length - 2];
-    if (prev && (prev.text === ")" || prev.text === "=>" || prev.text === "->")) return true;
-    return code.some((t) => t.kind === "keyword" && KOTLIN_OPEN.has(t.text));
-  }
-  const prev = code[code.length - 2];
-  if (prev && (prev.text === ")" || prev.text === "=>")) return true;
-  return code.some((t) => HEADER_KEYWORDS.has(t.text));
-}
-
-const DECL_START = new Set([
-  "if", "else", "for", "while", "do", "switch", "return", "goto", "break", "continue",
-  "case", "default", "sizeof", "typedef", "struct", "union", "enum", "int", "void", "char",
-  "long", "short", "float", "double", "signed", "unsigned", "const", "static", "extern",
-  "volatile", "inline", "auto", "register", "restrict", "_Bool", "_Complex", "_Imaginary",
-]);
-
 function isDeclaratorTail(line: LogicalLine): boolean {
   const code = codeTokens(line);
   if (code.length === 0) return false;
@@ -462,45 +431,12 @@ function pascalCueHasStatement(code: Tok[]): boolean {
   return false;
 }
 
-type BraceKind = "init" | "stmt";
-
 interface LayoutState {
   ternary: number;
   paren: number;
   bracket: number;
   braces: BraceKind[];
   braceParen: number[];
-}
-
-function braceKindAt(code: Tok[], index: number, hangText: string, lang: LangId): BraceKind {
-  if (lang === "kotlin") return "stmt";
-  const prev = code[index - 1];
-  if (lang === "zig") {
-    if (!prev) return "stmt";
-    if (prev.text === "=" || prev.text === "," || prev.text === "{" || prev.text === "." || prev.kind === "ident") return "init";
-    return "stmt";
-  }
-  if (!prev) return hangText === "=" || hangText === "," ? "init" : "stmt";
-  if (prev.text === "=" || prev.text === "," || prev.text === "{") return "init";
-  if (prev.text === "(") return "stmt";
-  if (prev.text !== ")") return "stmt";
-  let depth = 0;
-  for (let i = index - 1; i >= 0; i--) {
-    const tok = code[i];
-    if (!tok) continue;
-    if (tok.text === ")") depth++;
-    else if (tok.text === "(") {
-      depth--;
-      if (depth === 0) {
-        const before = code[i - 1];
-        if (!before || before.text === "=" || before.text === "," || before.text === "return" || before.text === "(") return "init";
-        if (before.text === "]" || before.text === "struct" || before.text === "union" || before.text === "enum") return "init";
-        if (before.kind === "keyword" && DECL_START.has(before.text) && !["if", "while", "for", "switch"].includes(before.text)) return "init";
-        return "stmt";
-      }
-    }
-  }
-  return "stmt";
 }
 
 interface Classified {
@@ -523,7 +459,7 @@ function atStatementLevel(braces: BraceKind[], braceParen: number[], paren: numb
   return paren === 0;
 }
 
-function classify(line: LogicalLine, state: LayoutState, hangText: string, labelColon: boolean, lang: LangId): Classified {
+function classify(line: LogicalLine, state: LayoutState, hangText: string, labelColon: boolean, hooks: LayoutHooks): Classified {
   let { ternary, paren, bracket } = state;
   const braces = state.braces.slice();
   const braceParen = state.braceParen.slice();
@@ -538,7 +474,7 @@ function classify(line: LogicalLine, state: LayoutState, hangText: string, label
     else if (t.text === "[") bracket++;
     else if (t.text === "]" && bracket > 0) bracket--;
     else if (t.text === "{") {
-      let kind = braceKindAt(code, n, hangText, lang);
+      let kind = hooks.braceKind(code, n, hangText);
       if (n === 0 && braces.at(-1) === "init") kind = "init";
       braces.push(kind);
       braceParen.push(paren);
@@ -546,17 +482,17 @@ function classify(line: LogicalLine, state: LayoutState, hangText: string, label
       const kind = braces.pop();
       braceParen.pop();
       if (kind === "init" && braces.at(-1) !== "init") closedInit = true;
-    } else if (t.text === "?" && lang !== "zig" && lang !== "kotlin") ternary++;
+    } else if (t.text === "?" && hooks.ternary) ternary++;
     else if (t.text === ":") {
       const isLast = n === code.length - 1;
       if (ternary > 0) ternary--;
       else if (isLast && atStatementLevel(braces, braceParen, paren, bracket)) blockColon = true;
-      else if (isLast && lang === "javascript" && code[n - 1]?.text === ")" && braces.at(-1) === "init" && bracket === 0) {
+      else if (isLast && hooks.colonInInit?.(code, n) && braces.at(-1) === "init" && bracket === 0) {
         blockColon = true;
       }
     }
   }
-  const opens = opensBlock(code, blockColon, labelColon, lang);
+  const opens = blockColon && hooks.opens(code, labelColon);
   const last = code[code.length - 1];
   const hanging = !opens && !!last && (HANGING.has(last.text) || ternary > 0);
   return { opens, hanging, ternary, paren, bracket, braces, braceParen, closedInit };
@@ -567,155 +503,6 @@ function effectiveParen(paren: number, braces: BraceKind[], braceParen: number[]
     if (braces[i] === "stmt") return Math.max(0, paren - (braceParen[i] ?? 0));
   }
   return paren;
-}
-
-function zigKeepsColon(code: Tok[]): boolean {
-  if (code.at(-1)?.text !== ":") return false;
-  const name = code.at(-2);
-  if (!name || name.kind !== "ident") return false;
-  const before = code.at(-3);
-  if (!before) return true;
-  if (before.text === "=" || before.text === "=>" || before.text === "|") return true;
-  return (
-    before.kind === "keyword" &&
-    ["return", "orelse", "else", "catch", "and", "or", "defer", "errdefer"].includes(before.text)
-  );
-}
-
-/** A container line takes a comma unless it is a declaration (`fn`, `const`, `var`). */
-function zigContainerLine(code: Tok[]): boolean {
-  let i = 0;
-  if (code[i]?.text === "pub" || code[i]?.text === "export") i++;
-  if (code[i]?.text === "pub" || code[i]?.text === "export") i++;
-  const head = code[i];
-  if (head?.kind === "keyword" && ["fn", "const", "var", "test", "usingnamespace", "comptime"].includes(head.text)) return false;
-  return code.length > 0;
-}
-
-function zigSuffixLine(line: LogicalLine): boolean {
-  const head = codeTokens(line)[0]?.text;
-  return head === "align" || head === "addrspace" || head === "linksection" || head === "callconv";
-}
-
-function zigSwitch(code: Tok[]): boolean {
-  let paren = 0;
-  for (const tok of code) {
-    if (tok.text === "(") paren++;
-    else if (tok.text === ")" && paren > 0) paren--;
-    else if (paren === 0 && tok.kind === "keyword" && tok.text === "switch") return true;
-  }
-  return false;
-}
-
-const ZIG_CONTAINERS = new Set(["struct", "enum", "union", "opaque", "error"]);
-
-/** `error{E}!T` and `struct { x: i32 }` inside a signature are types, not the block being opened. */
-function zigInlineContainer(code: Tok[]): boolean {
-  for (let i = 0; i < code.length; i++) {
-    const tok = code[i];
-    if (!tok || tok.kind !== "keyword" || !ZIG_CONTAINERS.has(tok.text)) continue;
-    let paren = 0;
-    for (let j = i + 1; j < code.length; j++) {
-      const next = code[j];
-      if (!next || next.text === ":") break;
-      if (next.text === "(") paren++;
-      else if (next.text === ")" && paren > 0) paren--;
-      else if (next.text === "{" && paren === 0) return true;
-    }
-  }
-  return false;
-}
-
-function zigHasFn(code: Tok[]): boolean {
-  let paren = 0;
-  for (const tok of code) {
-    if (tok.text === "(") paren++;
-    else if (tok.text === ")" && paren > 0) paren--;
-    else if (paren === 0 && tok.kind === "keyword" && (tok.text === "fn" || tok.text === "test")) return true;
-  }
-  return false;
-}
-
-/** `union(enum)` and `enum(u2)` are containers. A following `(` otherwise means the keyword is a type in a signature. */
-function zigParenContainer(code: Tok[], keyword: string): boolean {
-  let paren = 0;
-  for (let i = 0; i < code.length; i++) {
-    const tok = code[i];
-    if (!tok) continue;
-    if (tok.text === "(") paren++;
-    else if (tok.text === ")" && paren > 0) paren--;
-    else if (paren === 0 && tok.kind === "keyword" && tok.text === keyword && code[i + 1]?.text === "(") return true;
-  }
-  return false;
-}
-
-/** A Zig block whose brace is the end of a declaration, return, or catch takes a semicolon. */
-function zigValueSemi(code: Tok[]): boolean {
-  let paren = 0;
-  let sawEq = false;
-  let sawReturn = false;
-  let sawDecl = false;
-  let sawCatch = false;
-  for (const tok of code) {
-    if (tok.text === "(") paren++;
-    else if (tok.text === ")" && paren > 0) paren--;
-    else if (paren === 0) {
-      if (tok.text === "=") sawEq = true;
-      if (tok.text === "return") sawReturn = true;
-      if (tok.text === "const" || tok.text === "var") sawDecl = true;
-      if (tok.text === "catch" || tok.text === "orelse") sawCatch = true;
-    }
-  }
-  if (sawReturn || sawCatch) return true;
-  if (sawEq && (sawDecl || !sawReturn)) return true;
-  return false;
-}
-
-/** A Kotlin block on the right of `=` or `return` is an expression. It closes with `};`. */
-function kotlinValueSemi(code: Tok[]): boolean {
-  let paren = 0;
-  for (const tok of code) {
-    if (tok.text === "(") paren++;
-    else if (tok.text === ")" && paren > 0) paren--;
-    else if (paren === 0 && (tok.text === "=" || tok.text === "return")) return true;
-  }
-  return false;
-}
-
-/** A line of annotations only (`@Mark`, `@file:JvmName("x")`). It belongs to the next declaration. */
-function kotlinAnnotationOnly(code: Tok[]): boolean {
-  let i = 0;
-  let any = false;
-  while (i < code.length) {
-    if (code[i]?.text !== "@") return false;
-    any = true;
-    i++;
-    while (i < code.length) {
-      const tok = code[i];
-      if (!tok) break;
-      if (tok.kind === "ident" || tok.kind === "keyword" || tok.text === "." || tok.text === ":") {
-        i++;
-        continue;
-      }
-      break;
-    }
-    if (code[i]?.text === "(") {
-      let depth = 0;
-      for (; i < code.length; i++) {
-        const tok = code[i];
-        if (tok?.text === "(") depth++;
-        else if (tok?.text === ")") {
-          depth--;
-          if (depth === 0) {
-            i++;
-            break;
-          }
-        }
-      }
-      if (depth !== 0) return false;
-    }
-  }
-  return any;
 }
 
 function terminatorOf(
@@ -1294,6 +1081,7 @@ function pascalTrySection(line: LogicalLine): boolean {
 
 export function layoutSource(source: string, lang: LangId): LayoutResult {
   const profile = PROFILES[lang];
+  const hooks = profile.hooks.layout;
   const normalized = source.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const { tokens, notes } = lex(normalized, profile);
   const events: LayoutEvent[] = [];
@@ -1416,7 +1204,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     // must not grow a semicolon (`{$ENDIF};` is an empty arm when compiled out).
     const statement = /^(if|else|otherwise|while|for|with|on|repeat|case|try)$/i.test(frame.name);
     const inCase = stack.at(-1)?.name === "case";
-    const canMove = statement && profile.id === "pascal" && frame.closer === "end" && !frame.dot && !frame.skipShell;
+    const canMove = statement && hooks.beginEnd && frame.closer === "end" && !frame.dot && !frame.skipShell;
     const closes = canMove ? takeTrailingCloses(bucket, frame.headerIndent) : [];
     // The first `bodyCond` endifs close ifdefs opened in this body (`stmt {$IFDEF} more {$ENDIF} end`).
     // Later ones close a conditional wrapped around the statement (`end {$ENDIF}; else`).
@@ -1518,7 +1306,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
 
   /** A code line can close an ifdef opened on the line before (`{$IFDEF} X` / `Name , {$ENDIF} Y`). */
   function noteInlineCond(line: LogicalLine): void {
-    if (profile.id !== "pascal" || lineKind(line) !== "code") return;
+    if (!hooks.beginEnd || lineKind(line) !== "code") return;
     const top = stack.at(-1);
     if (!top || indentOf(line) < top.bodyIndent) return;
     for (const tok of line.tokens) {
@@ -1548,7 +1336,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         }
         // An ifdef opened in the body has to be closed before `end`. An endif
         // that only finishes a conditional from outside the body does not.
-        if (profile.id === "pascal" && top && indentOf(line) >= top.bodyIndent) {
+        if (hooks.beginEnd && top && indentOf(line) >= top.bodyIndent) {
           if (role === "open") top.bodyCond++;
           else if (role === "close") top.bodyCond = Math.max(0, top.bodyCond - 1);
         }
@@ -1642,6 +1430,13 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       if (!unbalanced(prev) && last !== "(" && last !== ",") break;
     }
     return [...lines.flat(), ...own];
+  }
+
+  /** Tokens of the statement that ends on this line, across the lines it continued from. */
+  let carried: Tok[] = [];
+  let carriedIndent = 0;
+  function statementTokens(line: LogicalLine): Tok[] {
+    return carried.length > 0 ? [...carried, ...codeTokens(line)] : codeTokens(line);
   }
 
   function statementStartIndent(index: number, line: LogicalLine): number {
@@ -1858,7 +1653,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     if (kind === "directive") {
       const text = line.tokens.map((tok) => tok.text).join("");
       const col = line.tokens[0]?.col ?? 1;
-      if (profile.id === "c") {
+      if (hooks.directiveIndent) {
         if (pending && col > pending.headerIndent) {
           stack.push({ ...pending, bodyIndent: col });
           events.push({ line: line.no, message: `Body of ${pending.name} starts at column ${col}` });
@@ -1913,7 +1708,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       continue;
     }
 
-    if (profile.id === "pascal" && hanging && indentOf(line) <= hangIndent) {
+    if (hooks.beginEnd && hanging && indentOf(line) <= hangIndent) {
       const head = foldText(codeTokens(line)[0]);
       const fresh = [
         "procedure", "function", "constructor", "destructor", "operator", "begin", "end",
@@ -1955,13 +1750,13 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         indent <= pending.headerIndent &&
         !(pending.wantsTail && indent === pending.headerIndent && isDeclaratorTail(line))
       ) {
-        if (profile.id === "pascal" && pending.keepOpen && indent === pending.headerIndent && pascalTrySection(line)) {
+        if (hooks.beginEnd && pending.keepOpen && indent === pending.headerIndent && pascalTrySection(line)) {
           // `try:` then `except:` is an empty protected block. Keep the try open.
           stack.push({ ...pending, bodyIndent: pending.headerIndent + 4 });
           pending = null;
         } else {
-          const endMod = profile.id === "pascal" && indent === pending.headerIndent ? pascalEndModifier(line) : null;
-          const headNow = profile.id === "pascal" ? foldText(codeTokens(line)[0]) : (codeTokens(line)[0]?.text ?? "");
+          const endMod = hooks.beginEnd && indent === pending.headerIndent ? pascalEndModifier(line) : null;
+          const headNow = hooks.beginEnd ? foldText(codeTokens(line)[0]) : (codeTokens(line)[0]?.text ?? "");
           const onHandler = pending.name.toLowerCase() === "on";
           const elseWord = headNow === "else" || headNow === "otherwise";
           const attachesNow = (elseWord || headNow === "catch") && !onHandler;
@@ -1979,7 +1774,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         const top = stack[stack.length - 1];
         if (!top || indent >= top.bodyIndent) break;
         if (bitfield && indent > indentOf(line)) break;
-        if (profile.id === "pascal" && top.keepOpen && indent === top.headerIndent && pascalTrySection(line)) {
+        if (hooks.beginEnd && top.keepOpen && indent === top.headerIndent && pascalTrySection(line)) {
           const section = codeTokens(line)[0]?.text.toLowerCase() ?? "";
           if (top.arm && section && top.arm !== section) {
             notes.push({
@@ -2002,34 +1797,27 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         flushClosing(top);
         held.push(...outer);
         const parent = stack.length > 1 ? stack[stack.length - 2] : undefined;
-        if (profile.id === "kotlin" && top.kotlinEnumConst && parent?.kind === "enum" && indent === parent.bodyIndent) {
-          const word = codeTokens(line)[0];
-          if (word?.kind === "keyword") top.valueSemi = true;
-          else top.commaChild = true;
-        }
+        hooks.beforeClose?.(top, parent, indent, codeTokens(line));
         popStack();
         lastClosedHeader = top.headerIndent;
         const lineCode = codeTokens(line);
         const declTail = top.wantsTail && isDeclaratorTail(line);
         const attrTail = top.closer === "}" && top.semiOnClose && isAttributeLine(lineCode);
-        const endMod = profile.id === "pascal" ? pascalEndModifier(line) : null;
-        const zigTail =
-          profile.id === "zig" &&
-          (top.kind === "struct" || top.kind === "union" || top.kind === "enum" || top.kind === "opaque" || top.kind === "error") &&
-          zigSuffixLine(line);
+        const endMod = hooks.beginEnd ? pascalEndModifier(line) : null;
+        const suffixTail = hooks.suffix?.(top, lineCode) ?? false;
         const tail =
           !absorbed &&
           stack.every((frame) => indent >= frame.bodyIndent) &&
           indent === top.headerIndent &&
-          (declTail || attrTail || !!endMod || zigTail);
+          (declTail || attrTail || !!endMod || suffixTail);
         if (tail) {
           const rendered = textOf({ segments: renderLine(line, "keep", ""), sourceLine: line.no }).trim();
           const openDecl = declTail && lineCode.at(-1)?.text === ",";
-          closeFrame(top, line.no, declTail || attrTail || zigTail ? rendered : endMod, openDecl);
+          closeFrame(top, line.no, declTail || attrTail || suffixTail ? rendered : endMod, openDecl);
           absorbed = true;
           if (openDecl) absorbedHang = true;
         } else {
-          const word = profile.id === "pascal" ? foldText(lineCode[0]) : (lineCode[0]?.text ?? "");
+          const word = hooks.beginEnd ? foldText(lineCode[0]) : (lineCode[0]?.text ?? "");
           const onHandler = top.name.toLowerCase() === "on";
           const elseWord = word === "else" || word === "otherwise";
           const attaches = (elseWord || word === "catch") && !onHandler;
@@ -2043,7 +1831,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
           indent === 1 ||
           state.braces.at(-1) === "stmt" ||
           stack.some((frame) => frame.bodyIndent === indent || frame.headerIndent === indent);
-        if (!aligned && profile.id !== "pascal") {
+        if (!aligned && !hooks.beginEnd) {
           notes.push({
             line: line.no,
             message: `Indent column ${indent} is not an open block boundary.`,
@@ -2064,7 +1852,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
           if (openDecl) absorbedHang = true;
           notes.push({ line: pending.line, message: `${pending.name} has no indented body.` });
         } else {
-          const pendingHead = profile.id === "pascal" ? foldText(codeTokens(line)[0]) : (codeTokens(line)[0]?.text ?? "");
+          const pendingHead = hooks.beginEnd ? foldText(codeTokens(line)[0]) : (codeTokens(line)[0]?.text ?? "");
           const onHandler = pending.name.toLowerCase() === "on";
           const elseWord = pendingHead === "else" || pendingHead === "otherwise";
           const attaches = (elseWord || pendingHead === "catch") && !onHandler;
@@ -2081,6 +1869,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       }
     }
 
+    if (closed > 0 || absorbed) carried = [];
     if (absorbed) {
       hanging = absorbedHang;
       hangText = absorbedHang ? "," : "";
@@ -2091,22 +1880,21 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
 
     const code = codeTokens(line);
     const head = code[0];
-    const headWord = profile.id === "pascal" ? foldText(head) : (head?.text ?? "");
+    const headWord = hooks.beginEnd ? foldText(head) : (head?.text ?? "");
     const doWhile = expectWhile && headWord === "while";
     expectWhile = false;
     const directiveBetween = held.some((line) => lineKind(line) === "directive");
-    const glueWord = headWord === "else" || headWord === "catch" || headWord === "otherwise" || (profile.id !== "pascal" && headWord === "finally") || doWhile;
+    const glueWord = headWord === "else" || headWord === "catch" || headWord === "otherwise" || (!hooks.beginEnd && headWord === "finally") || doWhile;
     const attaches = closed >= 1 && lastClosedHeader === indentOf(line);
     const glue =
       !!head &&
-      (head.kind === "keyword" || profile.id === "pascal") &&
+      (head.kind === "keyword" || hooks.beginEnd) &&
       glueWord &&
       attaches &&
       !directiveBetween &&
       held.every((line) => lineKind(line) !== "code") &&
       !noElseGlue &&
-      !(profile.id === "zig" && stack.at(-1)?.kind === "switch" && headWord === "else") &&
-      !(profile.id === "kotlin" && code.some((t) => t.text === "->"));
+      !hooks.noGlue?.(code, headWord, stack.at(-1)?.kind);
     let prefix: OutSegment[] | null = null;
     if (!noElseGlue && attaches && glueWord && out.length > 0) {
       let at = out.length;
@@ -2131,6 +1919,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       out.push(...explode(renderLine(line, "keep", ""), line.no));
       hanging = false;
       hangText = "";
+      carried = [];
       continue;
     }
     if (glue) {
@@ -2142,7 +1931,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       } else if (/^\s*end;$/.test(glued) && braceLine) {
         out.pop();
         prefix = [{ text: glued.replace(/end;$/, "end "), inserted: true }];
-      } else if (profile.id === "pascal" && braceLine && /;\s*$/.test(glued)) {
+      } else if (hooks.beginEnd && braceLine && /;\s*$/.test(glued)) {
         // A dropped then-shell leaves the statement's semicolon in front of else.
         out.pop();
         out.push({
@@ -2244,7 +2033,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       flushHeld();
     }
 
-    const next = classify(line, state, hangText, isLabelColon(index, line), profile.id);
+    const next = classify(line, state, hangText, isLabelColon(index, line), hooks);
     const ahead = nextCode(index);
     const aheadCode = ahead ? codeTokens(ahead) : [];
     const aheadIndex = ahead ? logical.indexOf(ahead) : -1;
@@ -2261,16 +2050,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         headText === "default");
     const joinString = code.at(-1)?.kind === "string" && aheadCode[0]?.kind === "string";
     const topKind = stack.at(-1)?.kind;
-    const zigContainer =
-      profile.id === "zig" &&
-      (topKind === "enum" || topKind === "error" || topKind === "struct" || topKind === "union" || topKind === "opaque");
-    const kotlinMemberLine = profile.id === "kotlin" && topKind === "enum" && code[0]?.kind === "keyword";
-    const inEnum =
-      (topKind === "switch" ||
-        (profile.id !== "zig" && (topKind === "enum" || topKind === "error")) ||
-        (zigContainer && zigContainerLine(code))) &&
-      next.braces.at(-1) !== "init" &&
-      !kotlinMemberLine;
+    const inEnum = hooks.commaBody(topKind, code) && next.braces.at(-1) !== "init";
     const indentedStar =
       (aheadCode[0]?.text === "*" || aheadCode[0]?.text === "&") && (aheadCode[0]?.col ?? 0) > indentOf(line);
     const cont =
@@ -2289,13 +2069,14 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       attributeContinues(code, aheadCode) ||
       attributeSuffix(aheadCode, afterCode) ||
       specifierContinues(code, aheadCode) ||
-      (aheadCode[0]?.text === "(" && (aheadCode[0]?.col ?? 0) > indentOf(line));
+      (aheadCode[0]?.text === "(" && (aheadCode[0]?.col ?? 0) > indentOf(line)) ||
+      (hooks.continues?.(code, aheadCode) ?? false);
 
-    const styleSource = profile.id === "pascal" ? pascalCueTokens(index, line, state.paren) : code;
-    let style = profile.id === "pascal" ? pascalStyle(styleSource) : null;
+    const styleSource = hooks.beginEnd ? pascalCueTokens(index, line, state.paren) : code;
+    let style = hooks.beginEnd ? pascalStyle(styleSource) : null;
     const topFrame = stack.at(-1);
     if (
-      profile.id === "pascal" &&
+      hooks.beginEnd &&
       !style?.open &&
       code.at(-1)?.text === ":" &&
       topFrame?.name === "case" &&
@@ -2328,7 +2109,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     }
     let opens = next.opens;
     let colon: "keep" | "brace" | "drop" | "semi" | "begin" | "arm" | "zlabel" = opens ? "brace" : "keep";
-    if (profile.id === "zig" && opens && zigKeepsColon(code)) {
+    if (opens && hooks.keepsColon?.(code)) {
       colon = "zlabel";
     }
     if (doWhile) {
@@ -2336,7 +2117,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       colon = code.at(-1)?.text === ":" ? "drop" : "keep";
     }
     if (
-      profile.id === "pascal" &&
+      hooks.beginEnd &&
       style?.open &&
       style.colon === "begin" &&
       !style.delayed &&
@@ -2359,14 +2140,13 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       opens = false;
       colon = "drop";
     }
-    if (profile.id === "kotlin" && topKind === "enum" && code[0]?.kind !== "keyword" && code.at(-1)?.text === ":" && !opens) {
-      // `RED:` is an enum constant body. A two-token ident colon is not a label here.
+    if (!opens && hooks.forceOpen?.(code, topKind)) {
       opens = true;
       colon = "brace";
     }
-    const anglesClosed = profile.id === "pascal" && code.at(-1)?.text === ">" && anglesBalance(code);
-    const trySection = profile.id === "pascal" && pascalTrySection(line);
-    const lineHanging = opens || anglesClosed || trySection ? false : next.hanging && !(profile.id === "pascal" && code.at(-1)?.text === "^");
+    const anglesClosed = hooks.beginEnd && code.at(-1)?.text === ">" && anglesBalance(code);
+    const trySection = hooks.beginEnd && pascalTrySection(line);
+    const lineHanging = opens || anglesClosed || trySection || hooks.finished?.(code) ? false : next.hanging && !(hooks.beginEnd && code.at(-1)?.text === "^");
     const effParen = effectiveParen(next.paren, next.braces, next.braceParen);
     const base = terminatorOf(
       line,
@@ -2386,28 +2166,9 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     if (splitHead && !doWhile && code.at(-1)?.text === ")" && !pascalCueHasStatement(code) && directiveBeforeNext(index, ahead)) term = "";
     if (term === "," && aheadCode[0]?.text === ",") term = "";
     if (term === ";" && aheadCode.length === 1 && aheadCode[0]?.text === ";") term = "";
-    if (
-      profile.id === "kotlin" &&
-      term === ";" &&
-      (aheadCode[0]?.text === "get" || aheadCode[0]?.text === "set" || aheadCode[0]?.text === "where") &&
-      code.some((t) => t.text === "val" || t.text === "var" || t.text === "fun")
-    ) {
-      term = "";
-    }
-    if (profile.id === "kotlin" && term === ";" && kotlinAnnotationOnly(code)) term = "";
-    const kotlinEnumMember =
-      profile.id === "kotlin" &&
-      topKind === "enum" &&
-      !kotlinMemberLine &&
-      !opens &&
-      aheadCode[0]?.kind === "keyword" &&
-      !!ahead &&
-      indentOf(ahead) === indentOf(line);
-    if (kotlinEnumMember) {
-      const lastText = code.at(-1)?.text;
-      term = lastText === ";" || lastText === "," ? "" : ";";
-    }
-    if (profile.id === "pascal") {
+    const view: LineView = { code, ahead: aheadCode, indent: indentOf(line), aheadIndent: ahead ? indentOf(ahead) : 0, top: topKind, opens };
+    if (hooks.terminator) term = hooks.terminator(term, view);
+    if (hooks.beginEnd) {
       if (stack.at(-1)?.asm) term = "";
       const words = pascalWords(code);
       const bare = words[0] ?? "";
@@ -2429,20 +2190,15 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       if (term === ";" && pascalIfdefExprContinues(logical, index, code)) term = "";
     }
 
-    const zigMulti =
-      profile.id === "zig" &&
-      term === ";" &&
-      code.length === 1 &&
-      code[0]?.kind === "string" &&
-      code[0].text.startsWith("\\\\");
-    const rendered = renderLine(line, colon, zigMulti ? "" : term, prefix !== null);
+    const termBelow = term === ";" && (hooks.termBelow?.(code) ?? false);
+    const rendered = renderLine(line, colon, termBelow ? "" : term, prefix !== null);
     out.push(...explode(prefix ? [...prefix, ...rendered] : rendered, line.no));
     noteInlineCond(line);
-    if (zigMulti) {
+    if (termBelow) {
       const pad = " ".repeat(Math.max(0, statementStartIndent(index, line) - 1));
       out.push({ segments: [{ text: `${pad};`, inserted: true }], sourceLine: line.no });
     }
-    if (profile.id === "pascal") {
+    if (hooks.beginEnd) {
       const last = out.at(-1);
       const joined = last ? textOf(last) : "";
       const wrapped = joined.includes(",") ? wrapPascalInit(joined) : joined;
@@ -2455,7 +2211,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     }
     if (term === ";") events.push({ line: line.no, message: "Inserted semicolon" });
     if (term === ",") events.push({ line: line.no, message: "Inserted comma" });
-    if (kotlinEnumMember && code.at(-1)?.text === ",") {
+    if (hooks.commaToSemi?.(view)) {
       const last = out.at(-1);
       const seg = last?.segments.at(-1);
       if (seg?.text.endsWith(",")) {
@@ -2468,35 +2224,31 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     }
     if (opens) {
       const tokens = styleSource;
-      const info = aggregateInfo(code);
-      if (profile.id === "zig") {
-        info.wantsTail = false;
-        if (zigInlineContainer(code)) info.kind = "block";
-        else if (info.kind === "block" && !zigHasFn(code) && zigParenContainer(code, "union")) info.kind = "union";
-        else if (info.kind === "block" && !zigHasFn(code) && zigParenContainer(code, "enum")) info.kind = "enum";
-        if (zigSwitch(code)) info.kind = "switch";
-      }
-      if (profile.id === "kotlin") {
-        info.wantsTail = false;
-        if (code.some((t) => t.kind === "keyword" && t.text === "enum")) info.kind = "enum";
-      }
-      const pwords = profile.id === "pascal" ? pascalWords(code) : [];
+      const header = hooks.wholeHeader ? statementTokens(line) : code;
+      const info = aggregateInfo(header);
+      const pwords = hooks.beginEnd ? pascalWords(code) : [];
       const openedName = pwords.includes("case") && pwords[pwords.length - 1] === "of" ? "case" : headerName(tokens);
       const inherited = headWord === "else" && carryValueSemi;
       if (headWord === "else") carryValueSemi = false;
-      pending = {
-        headerIndent: statementStartIndent(index, line),
-        bodyIndent: indentOf(line),
-        semiOnClose: semiOnClose(tokens, profile),
-        valueSemi:
-          (profile.id === "zig" && (zigValueSemi(code) || inherited)) ||
-          (profile.id === "kotlin" && kotlinValueSemi(code)) ||
-          (profile.id === "java" && code.at(-1)?.text === ":" && code.at(-2)?.text === ")" && code.some((t) => t.text === "=")),
-        commaChild: profile.id === "zig" && stack.at(-1)?.kind === "switch",
-        kotlinEnumConst: profile.id === "kotlin" && stack.at(-1)?.kind === "enum" && code[0]?.kind !== "keyword",
-        name: openedName,
+      const shape: FrameShape = {
         kind: info.kind,
         wantsTail: info.wantsTail,
+        semiOnClose: semiOnClose(hooks.wholeHeader ? header : tokens, profile),
+        valueSemi: false,
+        commaChild: false,
+        enumConst: false,
+      };
+      hooks.frame?.(header, shape, stack.at(-1)?.kind, inherited);
+      pending = {
+        headerIndent: hooks.wholeHeader && carried.length > 0 ? Math.min(carriedIndent, indentOf(line)) : statementStartIndent(index, line),
+        bodyIndent: indentOf(line),
+        semiOnClose: shape.semiOnClose,
+        valueSemi: shape.valueSemi,
+        commaChild: shape.commaChild,
+        enumConst: shape.enumConst,
+        name: openedName,
+        kind: shape.kind,
+        wantsTail: shape.wantsTail,
         line: line.no,
         opener: style?.opener ?? "{",
         closer: style?.closer ?? "}",
@@ -2512,12 +2264,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         assembler: pwords.includes("assembler"),
         hidesInit: false,
       };
-      if (
-        profile.id === "javascript" &&
-        next.braces.at(-1) === "init" &&
-        code.at(-1)?.text === ":" &&
-        code.at(-2)?.text === ")"
-      ) {
+      if (next.braces.at(-1) === "init" && hooks.hidesInit?.(code)) {
         next.braces.push("stmt");
         next.braceParen.push(next.paren);
         pending.hidesInit = true;
@@ -2527,6 +2274,15 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         line: line.no,
         message: pending.semiOnClose || pending.valueSemi ? `Opened ${pending.name}, will close with };` : `Opened ${pending.name}`,
       });
+    }
+    if (hooks.wholeHeader) {
+      const open = !opens && (lineHanging || (cont && base === ";" && term === "") || effParen > 0 || next.bracket > 0);
+      if (open) {
+        carriedIndent = carried.length > 0 ? Math.min(carriedIndent, indentOf(line)) : indentOf(line);
+        carried = [...carried, ...code];
+      } else {
+        carried = [];
+      }
     }
     state = {
       ternary: next.ternary,
