@@ -1,4 +1,4 @@
-#include "engine.h"
+#include "hooks.h"
 
 #include <string.h>
 
@@ -76,20 +76,79 @@ static const char *const KOTLIN_KEYWORDS[] = {
   "while",
 }
 
+static const char *const CPP_KEYWORDS[] = {
+  "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+  "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+  "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+  "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+  "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+  "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+  "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+  "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+  "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+  "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+  "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", "override", "final",
+  "__asm__", "__attribute__", "__attribute", "__declspec", "__typeof__", "__extension__",
+  "__restrict__", "__restrict", "__int128", "__thread",
+}
+
+static const char *const CPP_SEMI[] = { "class", "struct", "union", "enum" }
 static const char *const C_SEMI[] = { "struct", "union", "enum" }
 static const char *const ZIG_SEMI[] = { "struct", "union", "enum", "opaque", "error" }
 
+static const Hooks C_HOOKS = {
+  .lex = { .block_comments = true, .digit_separator = '\'', .number_suffix = SUFFIX_C, .digraph_directive = true, .unicode_ident_start = true, .unicode_escape = true, .punct = lex_c_punct },
+  .layout = { .ternary = true, .opens = layout_base_opens, .brace_kind = layout_base_brace, .comma_body = layout_base_comma_body, .directive_indent = true },
+  .spaced = { .control_breaks = true, .kr_body = true, .kr_decl = true, .label = spaced_base_label, .statement_expr = true, .aggregate = spaced_c_aggregate },
+}
+
+static const Hooks JAVA_HOOKS = {
+  .lex = { .block_comments = true, .digit_separator = '_', .number_suffix = SUFFIX_PLAIN, .unicode_ident_start = true },
+  .layout = { .ternary = true, .opens = layout_base_opens, .brace_kind = layout_base_brace, .comma_body = layout_base_comma_body, .frame = layout_java_frame },
+  .spaced = { .control_breaks = true, .kr_body = true, .kr_decl = true, .label = spaced_base_label },
+}
+
+static const Hooks JS_HOOKS = {
+  .lex = { .block_comments = true, .digit_separator = '_', .number_suffix = SUFFIX_PLAIN },
+  .layout = { .ternary = true, .opens = layout_base_opens, .brace_kind = layout_base_brace, .comma_body = layout_base_comma_body, .colon_in_init = layout_js_colon_in_init },
+  .spaced = { .control_breaks = true, .kr_body = true, .kr_decl = true, .label = spaced_base_label },
+}
+
+static const Hooks PASCAL_HOOKS = {
+  .lex = { .block_comments = true, .number_suffix = SUFFIX_PLAIN, .unicode_ident_start = true, .fold_case = true, .token = lex_pascal_token },
+  .layout = { .ternary = true, .opens = layout_base_opens, .brace_kind = layout_base_brace, .comma_body = layout_base_comma_body, .begin_end = true },
+  .spaced = { .control_breaks = true, .kr_body = true, .kr_decl = true, .label = spaced_base_label, .convert = to_pascal_spaced },
+}
+
+static const Hooks ZIG_HOOKS = {
+  .lex = { .digit_separator = '_', .number_suffix = SUFFIX_NONE, .unicode_ident_start = true, .token = lex_zig_token },
+  .layout = { .opens = layout_zig_opens, .brace_kind = layout_zig_brace, .suffix = layout_zig_suffix, .no_glue = layout_zig_no_glue,
+    .comma_body = layout_zig_comma_body, .keeps_colon = layout_zig_keeps_colon, .term_below = layout_zig_term_below, .frame = layout_zig_frame },
+  .spaced = { .general = spaced_zig_general, .kr_decl = true, .comma_ends = spaced_zig_comma_ends, .header = spaced_zig_header,
+    .enum_body = spaced_zig_enum_body, .drop_after = spaced_zig_drop_after, .brace = spaced_zig_brace, .inline_colon = true, .label = spaced_no_label },
+}
+
+static const Hooks KOTLIN_HOOKS = {
+  .lex = { .block_comments = true, .digit_separator = '_', .number_suffix = SUFFIX_PLAIN, .unicode_ident_start = true, .nested_comments = true, .string = lex_kotlin_string, .punct = lex_kotlin_punct },
+  .layout = { .opens = layout_kotlin_opens, .brace_kind = layout_kotlin_brace, .enum_const_close = true, .no_glue = layout_kotlin_no_glue,
+    .comma_body = layout_kotlin_comma_body, .force_open = layout_kotlin_force_open, .terminator = layout_kotlin_terminator,
+    .comma_to_semi = layout_kotlin_comma_to_semi, .frame = layout_kotlin_frame },
+  .spaced = { .general = spaced_kotlin_general, .line_break = spaced_kotlin_line_break, .keep_semi = spaced_kotlin_keep_semi,
+    .drop_after = spaced_kotlin_drop_after, .list_break = spaced_kotlin_list_break, .brace = spaced_kotlin_brace, .inline_colon = true, .label = spaced_no_label },
+}
+
 static const Profile PROFILES[] = {
-  { LANG_C, C_KEYWORDS, sizeof C_KEYWORDS / sizeof C_KEYWORDS[0], C_SEMI, 3, true, false, false },
-  { LANG_JAVA, JAVA_KEYWORDS, sizeof JAVA_KEYWORDS / sizeof JAVA_KEYWORDS[0], NULL, 0, false, false, false },
-  { LANG_JAVASCRIPT, JS_KEYWORDS, sizeof JS_KEYWORDS / sizeof JS_KEYWORDS[0], NULL, 0, false, true, true },
-  { LANG_PASCAL, PASCAL_KEYWORDS, sizeof PASCAL_KEYWORDS / sizeof PASCAL_KEYWORDS[0], NULL, 0, false, false, false },
-  { LANG_ZIG, ZIG_KEYWORDS, sizeof ZIG_KEYWORDS / sizeof ZIG_KEYWORDS[0], ZIG_SEMI, 5, false, false, false },
-  { LANG_KOTLIN, KOTLIN_KEYWORDS, sizeof KOTLIN_KEYWORDS / sizeof KOTLIN_KEYWORDS[0], NULL, 0, false, false, false },
+  { LANG_C, C_KEYWORDS, sizeof C_KEYWORDS / sizeof C_KEYWORDS[0], C_SEMI, 3, true, false, false, &C_HOOKS },
+  { LANG_JAVA, JAVA_KEYWORDS, sizeof JAVA_KEYWORDS / sizeof JAVA_KEYWORDS[0], NULL, 0, false, false, false, &JAVA_HOOKS },
+  { LANG_JAVASCRIPT, JS_KEYWORDS, sizeof JS_KEYWORDS / sizeof JS_KEYWORDS[0], NULL, 0, false, true, true, &JS_HOOKS },
+  { LANG_PASCAL, PASCAL_KEYWORDS, sizeof PASCAL_KEYWORDS / sizeof PASCAL_KEYWORDS[0], NULL, 0, false, false, false, &PASCAL_HOOKS },
+  { LANG_ZIG, ZIG_KEYWORDS, sizeof ZIG_KEYWORDS / sizeof ZIG_KEYWORDS[0], ZIG_SEMI, 5, false, false, false, &ZIG_HOOKS },
+  { LANG_KOTLIN, KOTLIN_KEYWORDS, sizeof KOTLIN_KEYWORDS / sizeof KOTLIN_KEYWORDS[0], NULL, 0, false, false, false, &KOTLIN_HOOKS },
+  { LANG_CPP, CPP_KEYWORDS, sizeof CPP_KEYWORDS / sizeof CPP_KEYWORDS[0], CPP_SEMI, 4, true, false, false, &CPP_HOOKS },
 }
 
 const Profile *profile_get(LangId lang):
-    if (lang > LANG_KOTLIN):
+    if (lang > LANG_CPP):
         return &PROFILES[0]
     return &PROFILES[lang]
 
@@ -130,7 +189,51 @@ bool lang_parse(const char *text, LangId *out):
     if (strcmp(text, "zig") == 0):
         *out = LANG_ZIG
         return true
+    if (strcmp(text, "cpp") == 0):
+        *out = LANG_CPP
+        return true
     if (strcmp(text, "kotlin") == 0):
         *out = LANG_KOTLIN
         return true
+    return false
+
+TokSpan span_of(const Tok *t, size_t n):
+    TokSpan s
+    s.t = t
+    s.n = t == NULL ? 0 : (int)n
+    return s
+
+TokSpan span_slice(TokSpan s, int from, int to):
+    if (from < 0):
+        from = 0
+    if (to > s.n):
+        to = s.n
+    if (from >= to):
+        return span_of(NULL, 0)
+    return span_of(s.t + from, (size_t)(to - from))
+
+const Tok *span_at(TokSpan s, int i):
+    return i >= 0 && i < s.n ? &s.t[i] : NULL
+
+bool tok_text_is(const Tok *tok, const char *text):
+    return tok != NULL && rt_eq_cstr(tok->text, tok->len, text)
+
+bool span_is(TokSpan s, int i, const char *text):
+    return tok_text_is(span_at(s, i), text)
+
+bool span_in(TokSpan s, int i, const char *const *words):
+    const Tok *tok = span_at(s, i)
+    size_t k
+    if (tok == NULL):
+        return false
+    for (k = 0; words[k] != NULL; k++):
+        if (rt_eq_cstr(tok->text, tok->len, words[k])):
+            return true
+    return false
+
+bool span_has(TokSpan s, const char *text):
+    int i
+    for (i = 0; i < s.n; i++):
+        if (span_is(s, i, text)):
+            return true
     return false

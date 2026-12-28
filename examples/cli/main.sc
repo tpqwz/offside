@@ -36,8 +36,8 @@ static const char HELP[] =
   "offside emit <file> [--plain] [--spaced] [--map <file>]\n"
   "offside space <file>\n"
   "\n"
-  "  .sc .sjava .sjs .spas .szig .skt    spaced source\n"
-  "  .c .h .java .js .zig .kt       host C, Java, JavaScript, Zig, Kotlin\n"
+  "  .sc .scpp .sjava .sjs .spas .szig .skt    spaced source\n"
+  "  .c .h .cpp .hpp .java .js .zig .kt       host C, C++, Java, JavaScript, Zig, Kotlin\n"
   "  .pas .pp .lpr .dpr .inc    host Pascal\n"
   "\n"
   "  offside run hello.sc -- -O2\n"
@@ -47,7 +47,7 @@ static const char HELP[] =
   "  offside run demo.szig\n"
   "  offside run demo.skt\n"
   "\n"
-  "  --lang c|java|javascript|pascal|zig|kotlin   ignore the extension\n"
+  "  --lang c|cpp|java|javascript|pascal|zig|kotlin   ignore the extension\n"
   "  --spaced                   host extension, spaced dialect (emit and run)\n"
   "  --map <file>               write \"host-line spaced-line\" pairs (emit)\n"
   "  --cc <compiler>            C compiler, else tcc or cc\n"
@@ -61,6 +61,7 @@ static const char HELP[] =
   "  run accepts either, then compiles.\n"
   "\n"
   "  C: tcc defaults to -std=c99. gcc and clang default to -std=gnu2x.\n"
+  "  C++: g++ or clang++ with -std=c++20. OFFSIDE_CXX, CXX, or --cc picks the compiler.\n"
   "  Pascal: Free Pascal (ppcx64). FPC or OFFSIDE_FPC picks the compiler.\n"
   "  Zig: zig run. OFFSIDE_ZIG or --cc picks the compiler.\n"
   "  Kotlin: kotlinc, then java -jar. OFFSIDE_KOTLIN or --cc picks kotlinc.\n"
@@ -173,6 +174,20 @@ static const char *default_c_compiler(Arena *arena):
     found = which_cmd(arena, "gcc")
     return found != NULL ? found : "cc"
 
+static const char *default_cpp_compiler(Arena *arena):
+    static const char *const names[] = { "g++", "clang++", "c++" }
+    const char *env = getenv("OFFSIDE_CXX")
+    size_t i
+    if (env == NULL || env[0] == '\0'):
+        env = getenv("CXX")
+    if (env != NULL && env[0] != '\0'):
+        return env
+    for (i = 0; i < sizeof names / sizeof names[0]; i++):
+        const char *found = which_cmd(arena, names[i])
+        if (found != NULL):
+            return found
+    return "c++"
+
 static const char *default_pascal_compiler(Arena *arena):
     const char *env = getenv("OFFSIDE_FPC")
     const char *found
@@ -202,6 +217,13 @@ static void add_implicit_std(ArgList *args, const char *compiler, const ArgList 
         args_push(args, "-std=gnu2x")
         return
     args_push(args, "-std=c99")
+
+static void add_implicit_cpp_std(ArgList *args, const ArgList *flags):
+    size_t i
+    for (i = 0; i < flags->len; i++):
+        if (strcmp(flags->items[i], "-std") == 0 || strncmp(flags->items[i], "-std=", 5) == 0):
+            return
+    args_push(args, "-std=c++20")
 
 static char *read_whole(const char *path, size_t *len, const char **error):
     FILE *fp = fopen(path, "rb")
@@ -617,7 +639,7 @@ static int run_c(Arena *arena, const char *compiler, const char *source_path, co
                      if (dir == NULL):
                          fputs("offside: cannot make a temporary directory\n", stderr)
                          return 1
-                     host_name = host_file_name(arena, LANG_C, source_path, result->code)
+                     host_name = host_file_name(arena, result->language == LANG_CPP ? LANG_CPP : LANG_C, source_path, result->code)
                      host_path = arena_printf(arena, "%s%c%s", dir, DIR_SEP, host_name)
                      render_host(arena, result, source_path, report, &rendered)
                      if (write_text(host_path, rendered.code) != 0):
@@ -626,7 +648,10 @@ static int run_c(Arena *arena, const char *compiler, const char *source_path, co
                          free(dir)
                          return 1
                      memset(&args, 0, sizeof args)
-                     add_implicit_std(&args, compiler, cc_flags)
+                     if (result->language == LANG_CPP):
+                         add_implicit_cpp_std(&args, cc_flags)
+                     else:
+                         add_implicit_std(&args, compiler, cc_flags)
                      args_push(&args, "-I")
                      args_push(&args, parent_dir(arena, source_path))
                      {
@@ -939,7 +964,7 @@ static int parse_plan(int argc, char **argv, Plan *plan, const char **error):
                 continue
             if (strcmp(argv[i], "--lang") == 0 || strcmp(argv[i], "-l") == 0):
                 if (i + 1 >= argc):
-                    *error = "--lang needs c, java, javascript, pascal, zig, or kotlin."
+                    *error = "--lang needs c, cpp, java, javascript, pascal, zig, or kotlin."
                     return 2
                 plan->lang = argv[++i]
                 continue
@@ -994,6 +1019,8 @@ static const char *lang_name(LangId lang):
         return "zig"
     if (lang == LANG_KOTLIN):
         return "kotlin"
+    if (lang == LANG_CPP):
+        return "cpp"
     return "c"
 
 static int execute(Plan *plan):
@@ -1062,6 +1089,9 @@ static int execute(Plan *plan):
         return 0
     if (kind.lang == LANG_C):
         code = run_c(scratch, plan->cc != NULL ? plan->cc : default_c_compiler(scratch), plan->file, &laid,
+                 &plan->cc_flags, &plan->program_args, plan->keep, !kind.host)
+    else if (kind.lang == LANG_CPP):
+        code = run_c(scratch, plan->cc != NULL ? plan->cc : default_cpp_compiler(scratch), plan->file, &laid,
                  &plan->cc_flags, &plan->program_args, plan->keep, !kind.host)
     else if (kind.lang == LANG_JAVA):
         code = run_java(scratch, plan->file, &laid, &plan->cc_flags, &plan->program_args, plan->keep, !kind.host)

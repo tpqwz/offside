@@ -1,0 +1,68 @@
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace probe:
+    enum class Mode : int:
+        Off
+        On = 2
+
+    template <typename T>
+    class Stack:
+        public:
+        Stack() = default
+        explicit Stack(T first) : items_{first}:
+            items_.push_back(first)
+        void push(const T& v):
+            items_.push_back(v)
+        auto size() const noexcept -> std::size_t:
+            return items_.size()
+        bool operator==(const Stack& other) const:
+            return items_ == other.items_
+        private:
+        std::vector<T> items_
+
+    template <typename T>
+    T twice(T v):
+        return v + v
+
+    struct Point:
+        int x
+        int y
+
+extern "C":
+    int one():
+        return 1
+
+int main():
+    probe::Stack<int> s
+    for (int i : {1, 2, 3}):
+        s.push(i)
+    auto add = [&s](int v):
+        s.push(v)
+        return s.size()
+    if (add(4) != 4):
+        return 1
+    probe::Point p{.x = 1, .y = 2}
+    auto [x, y] = p
+    const char* raw = R"x(a "quoted" { brace })x"
+    int big = 1'000
+    std::vector<std::vector<int>> grid{{1, 2}, {3}}
+    try:
+        if (probe::twice(x + y) != 6 || big != 1000 || grid.size() != 2):
+            throw std::runtime_error(raw)
+    catch (const std::exception& e):
+        std::puts(e.what())
+        return 1
+    switch (one()):
+        case 1:
+            break
+        default:
+            return 1
+    #if 0
+    return 2
+    #else
+    std::puts("ok")
+    return 0
+    #endif

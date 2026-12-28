@@ -20,6 +20,11 @@ const KNOWN = [
   "point.zig",
   "Box.skt",
   "Box.kt",
+  "box.scpp",
+  "box.cpp",
+  "box.cc",
+  "box.hpp",
+  "box.hpp.scpp",
 ];
 
 describe("file names", () => {
@@ -44,6 +49,13 @@ describe("file names", () => {
     assert.equal(outputName("engine.h.sc", "c", true, ""), "engine.h");
     assert.equal(outputName("engine.h", "c", false, ""), "engine.h.sc");
     assert.equal(outputName("Hello.SC", "c", true, ""), "Hello.c");
+  });
+
+  it("pairs spaced C++ with host C++, and a header with itself", () => {
+    assert.equal(outputName("box.scpp", "cpp", true, ""), "box.cpp");
+    assert.equal(outputName("box.cpp", "cpp", false, ""), "box.scpp");
+    assert.equal(outputName("box.hpp.scpp", "cpp", true, ""), "box.hpp");
+    assert.equal(outputName("box.hpp", "cpp", false, ""), "box.hpp.scpp");
   });
 
   it("pairs the other five dialects", () => {

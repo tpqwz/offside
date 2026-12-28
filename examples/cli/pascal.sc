@@ -350,6 +350,7 @@ static const char *trim_copy(Arena *arena, const char *s, size_t n):
     rt_trim(s == NULL ? "" : s, s == NULL ? 0u : n, &t, &tn)
     return arena_copy(arena, t, tn)
 
+/* Collapse whitespace outside quotes. `'  '` is a string; `' '` is a char. */
 static const char *collapse_ws_trim(Arena *arena, const char *s):
     Buf buf
     size_t i
@@ -1218,6 +1219,7 @@ static bool pb_endif_before_semi(const PascalBack *pb, size_t from, size_t semi_
             depth--
     return false
 
+/* {$INCLUDE} and {$I file}. {$I+} and {$I-} are I/O switches, and {$IF} is not {$I}. */
 static bool dir_is_include(const char *text, size_t n):
     const char *s
     size_t sn
@@ -1237,6 +1239,7 @@ static bool dir_is_include(const char *text, size_t n):
         i++
     return i >= sn || (s[i] != '+' && s[i] != '-')
 
+/* The gap is only include directives, so they belong to the expression. */
 static bool pb_include_only_gap(const PascalBack *pb, size_t from_pos, size_t to_pos):
     bool saw = false
     size_t i
@@ -1309,6 +1312,7 @@ static const char *pb_take_until(PascalBack *pb, const char *const *stops):
             const Tok *prev = pb_code_at(pb, pb->i - 1u)
             bool keep = prev != NULL && pb_include_only_gap(pb, prev->end, tok->start)
             const char *text = pb_flat(pb, from, pb->i, keep)
+            /* {$IFDEF} before else stays outside. {$I %FPCVERSION%} is the expression. */
             if (!keep):
                 pb_park_boundary(pb, pb->i)
             return text
@@ -1457,9 +1461,9 @@ static bool pb_decl_boundary(const PascalBack *pb):
     const char *word = pb_word(pb)
     const Tok *prev
     if (str_eq(word, "cvar") || str_eq(word, "const") || str_eq(word, "var") || str_eq(word, "label")
-        || str_eq(word, "threadvar") || str_eq(word, "resourcestring") || str_eq(word, "implementation")
-        || str_eq(word, "initialization") || str_eq(word, "finalization") || str_eq(word, "uses")):
-        return true
+          || str_eq(word, "threadvar") || str_eq(word, "resourcestring") || str_eq(word, "implementation")
+          || str_eq(word, "initialization") || str_eq(word, "finalization") || str_eq(word, "uses")):
+              return true
     if (!str_eq(word, "type")):
         return false
     prev = pb->i == 0 ? NULL : pb_code_at(pb, pb->i - 1u)
@@ -1504,6 +1508,8 @@ static const char *pb_take_balanced(PascalBack *pb):
             pb->i++
             continue
         else if (paren == 0 && bracket == 0 && ends == 0 && pb->i > from && pb_statement_boundary(pb, from, pb->i)):
+            /* {$endif} closed a conditional that was already open. The next
+                     declaration is another include section, not this const's class body. */
             const char *text = pb_flat(pb, from, pb->i, false)
             pb_park_boundary(pb, pb->i)
             return pb_mark_open(pb, text)
@@ -2181,6 +2187,7 @@ static void pb_parse_routine(PascalBack *pb, int indent, bool bodies):
         pb_parse_sequence(pb, indent + 4, STOP_END, true)
         pb_consume_end(pb)
 
+/* A comment or directive in [from, to). to == SIZE_MAX runs through the file. */
 static bool pb_gap_trivia(const PascalBack *pb, size_t from_pos, size_t to_pos):
     size_t i
     for (i = 0; i < pb->ntokens; i++):
@@ -2193,6 +2200,8 @@ static bool pb_gap_trivia(const PascalBack *pb, size_t from_pos, size_t to_pos):
             return true
     return false
 
+/* `then release;` is one statement. `then Foo else` stays a block.
+   A directive after the enclosing end stays a block: that end is omitted. */
 static bool pb_simple_cue(const PascalBack *pb, size_t cue_end):
     const Tok *start = pb_code_at(pb, pb->i)
     const char *word
@@ -2239,6 +2248,7 @@ static bool pb_simple_cue(const PascalBack *pb, size_t cue_end):
     next_word = pb_word_at(pb, semi + 1u)
     if (str_eq(next_word, "else") || str_eq(next_word, "otherwise")):
         return false
+    /* `end` is not written back. A directive after it would sit on this statement. */
     if (str_eq(next_word, "end")):
         size_t after = semi + 2u
         const Tok *after_tok = pb_code_at(pb, after)
@@ -2259,6 +2269,7 @@ static bool pb_simple_cue(const PascalBack *pb, size_t cue_end):
 static void pb_parse_headed(PascalBack *pb, int indent, bool bodies):
     const char *kind = pb_word(pb)
     size_t if_pos = tok_start_or(pb_code_at(pb, pb->i), 0)
+    /* `on E: Exception do` uses do. Only `if` uses then. */
     const char *cue_word = str_eq(kind, "if") ? "then" : "do"
     size_t cue = pb_find_cue(pb, cue_word)
     const char *header
@@ -2275,6 +2286,7 @@ static void pb_parse_headed(PascalBack *pb, int indent, bool bodies):
     else:
         pb_line(pb, indent, ensure_colon(pb->arena, header))
         pb_parse_cue_body(pb, indent + 4, bodies, cue_end)
+    /* `else` after `on` belongs to `except`, not to the handler. */
     if (str_eq(kind, "if")
           && (pb_at(pb, "else") || pb_at(pb, "otherwise"))
           && !pb_if_already_ended(pb)
@@ -2287,10 +2299,13 @@ static void pb_parse_headed(PascalBack *pb, int indent, bool bodies):
               if_tok = pb_code_at(pb, pb->i)
               if (str_eq(word, "else") && pb_at(pb, "if") && if_tok != NULL
                       && !pb_open_cond_between(pb, else_end, if_tok->start)):
+                          /* `else` / `{$endif}` / `if` stays two statements. Gluing it makes a
+                                   dangling else when that ifdef is compiled out. */
                           if (pb_endif_between(pb, else_end, if_tok->start) || pb_mid_between(pb, else_end, if_tok->start)):
                               pb_line(pb, indent, arena_printf(pb->arena, "%s:", word))
                               pb_pull(pb)
                               pb_flush_trivia(pb, indent)
+                              /* {$endif} shares the next statement with this else. {$else} does not. */
                               if (pb_endif_between(pb, else_end, if_tok->start)):
                                   pb_note_bare_else(pb)
                           else:
@@ -2411,8 +2426,8 @@ static void pb_parse_case(PascalBack *pb, int indent, bool bodies):
             else if (!pb_at(pb, "end") && !pb_looks_like_case_label(pb)):
                 pb_parse_item(pb, indent + 8, bodies)
                 /* Further statements belong to the else. An {$ENDIF} that closes an
-                   {$IFDEF} opened before `else` stays beside `else`, or the arm's
-                   `end` survives when that branch is compiled out. */
+                           {$IFDEF} opened before `else` stays beside `else`, or the arm's
+                           `end` survives when that branch is compiled out. */
                 if (wrap != SIZE_MAX):
                     while (pb->i < pb->ncode && !pb_at(pb, "end") && !pb_at(pb, "else") && !pb_at(pb, "otherwise")):
                         const Tok *next = pb_code_at(pb, pb->i)
@@ -2570,7 +2585,7 @@ static void pb_parse_section(PascalBack *pb, int indent, bool bodies, bool (*sto
         if (ends_section(word)):
             break
         /* `cvar` / `external` before `Name : Type` is its own line, so a comment
-           between `external` and the name stays in front of the name. */
+               between `external` and the name stays in front of the name. */
         if (str_eq(word, "cvar") || (str_eq(word, "external") && pb_external_var(pb))):
             pb_line(pb, indent + 4, pb_mark_open(pb, word))
             pb->i++
@@ -2764,6 +2779,7 @@ static void pb_parse_item(PascalBack *pb, int indent, bool bodies):
         else_end = tok_end_or(pb_code_at(pb, pb->i == 0 ? 0 : pb->i - 1u), 0)
         if (str_eq(word, "else") && pb_at(pb, "if")):
             const Tok *if_tok = pb_code_at(pb, pb->i)
+            /* `else` / `{$endif}` / `if` is the tail of an ifdef, not `else if`. */
             if (if_tok != NULL && (pb_endif_between(pb, else_end, if_tok->start) || pb_mid_between(pb, else_end, if_tok->start))):
                 pb_line(pb, indent, arena_printf(pb->arena, "%s:", word))
                 pb_pull(pb)

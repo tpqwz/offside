@@ -1,6 +1,6 @@
 /* Host C, Java, or JavaScript back into the spaced dialect.
    Behavior-preserving translation of src/lib/layout/spaced.ts. */
-#include "engine.h"
+#include "hooks.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -27,13 +27,6 @@ typedef enum ColonWhere:
     WHERE_OWN
     WHERE_READY
 ColonWhere
-
-typedef enum BraceRole:
-    ROLE_INIT = 0
-    ROLE_EXPR
-    ROLE_COLON
-    ROLE_KEEP
-BraceRole
 
 typedef enum DirRole:
     DIR_OPEN = 0
@@ -90,6 +83,9 @@ typedef struct Converter:
     const char *source
     size_t sourcelen
     LangId lang
+    const SpacedHooks *hooks
+    HostView view
+    StrVec kept
     Tok *code
     int ncode
     Tok *tokens
@@ -166,6 +162,7 @@ static Parsed parse_stmt(Converter *cv, int i)
 static Parsed parse_label(Converter *cv, int i)
 static Parsed parse_case(Converter *cv, int i)
 static Parsed parse_control(Converter *cv, int i)
+static Parsed bare_control(Converter *cv, int i, int close)
 static Parsed parse_else(Converter *cv, int i)
 static Parsed parse_do(Converter *cv, int i)
 static Parsed parse_try(Converter *cv, int i)
@@ -973,7 +970,12 @@ static Str strip_semis(Converter *cv, int from, int to):
         buf_append(&buf, src_slice(cv, pos, tok->start).s, src_slice(cv, pos, tok->start).n)
         skip = tok_is(tok, ";") && paren == 0 && bracket == 0 && brace == 0
         if (!skip && tok->text != NULL):
-            buf_append(&buf, tok->text, tok->len)
+            if (cv->hooks->keep_strings && tok->kind == TOK_STRING && memchr(tok->text, '\n', tok->len) != NULL):
+                const char *mark = arena_printf(cv->arena, "\x01%zu\x01", cv->kept.len)
+                strvec_push(cv->arena, &cv->kept, str_make(tok->text, tok->len))
+                buf_puts(&buf, mark)
+            else:
+                buf_append(&buf, tok->text, tok->len)
         if (tok_is(tok, "(")):
             paren++
         else if (tok_is(tok, ")") && paren > 0):
@@ -1213,10 +1215,8 @@ static bool list_body(const Converter *cv, int brace, int close):
             nest--
         else if (paren == 0 && bracket == 0 && nest == 0 && tok->kind == TOK_KEYWORD && tok_is(tok, "fn")):
             return false
-        else if (cv->lang == LANG_KOTLIN && paren == 0 && bracket == 0 && nest == 0 && tok_is(tok, ";")):
-            const Tok *next = code_at(cv, k + 1)
-            if (next != NULL && next->kind == TOK_KEYWORD):
-                return false
+        else if (cv->hooks->list_break != NULL && paren == 0 && bracket == 0 && nest == 0 && cv->hooks->list_break(&cv->view, k)):
+            return false
     return true
 
 static BraceRole zig_brace(const Converter *cv, int index):
@@ -1437,10 +1437,8 @@ static BraceRole kotlin_brace(const Converter *cv, int index):
 
 static BraceRole brace_role(Converter *cv, int index):
     const Tok *prev
-    if (cv->lang == LANG_ZIG):
-        return zig_brace(cv, index)
-    if (cv->lang == LANG_KOTLIN):
-        return kotlin_brace(cv, index)
+    if (cv->hooks->brace != NULL):
+        return cv->hooks->brace(&cv->view, index)
     prev = code_at(cv, index - 1)
     if (prev == NULL):
         return ROLE_KEEP
@@ -1609,7 +1607,7 @@ static Str last_line(Str s):
 
 static ColonWhere colon_where(const Converter *cv, int brace, Str header):
     const Tok *prev
-    if (cv->lang == LANG_ZIG || cv->lang == LANG_KOTLIN):
+    if (cv->hooks->inline_colon):
         (void)header
         (void)brace
         return WHERE_INLINE
@@ -1619,11 +1617,21 @@ static ColonWhere colon_where(const Converter *cv, int brace, Str header):
     return has_header_word(last_line(header)) ? WHERE_INLINE : WHERE_OWN
 
 static bool is_label(const Converter *cv, int i):
+    return cv->hooks->label(cv->view.code, i)
+
+static bool is_case(const Converter *cv, int i):
     const Tok *tok = code_at(cv, i)
-    const Tok *colon = code_at(cv, i + 1)
-    if (cv->lang == LANG_ZIG || cv->lang == LANG_KOTLIN):
+    if (!tok_is(tok, "case") && !tok_is(tok, "default")):
         return false
-    return tok != NULL && tok->kind == TOK_IDENT && tok_is(colon, ":")
+    return !(cv->hooks->not_case != NULL && cv->hooks->not_case(cv->view.code, i))
+
+static Str rewrite(Converter *cv, const char *(*fn)(Arena *, const char *, size_t, size_t *), Str text):
+    size_t n = 0
+    const char *out
+    if (fn == NULL):
+        return text
+    out = fn(cv->arena, text.s == NULL ? "" : text.s, text.n, &n)
+    return str_make(out, n)
 
 static int find_case_colon(const Converter *cv, int i):
     int paren = 0
@@ -1823,7 +1831,7 @@ static void push_text_item(Converter *cv, MixVec *items, int chunk, int to):
     Mix item
     if (to < chunk):
         return
-    text = strip_semis(cv, chunk, to)
+    text = rewrite(cv, cv->hooks->statement, strip_semis(cv, chunk, to))
     if (str_trim(text).n == 0):
         return
     memset(&item, 0, sizeof item)
@@ -1916,6 +1924,7 @@ static Parsed parse_case(Converter *cv, int i):
     int after
     Parsed p
     Str header
+    const Tok *brace_close = NULL
     memset(&nodes, 0, sizeof nodes)
     if (colon < 0):
         const Tok *tok = code_at(cv, i)
@@ -1940,6 +1949,7 @@ static Parsed parse_case(Converter *cv, int i):
         nodes = vec_concat(cv->arena, &nodes, &lead)
         if (tok_is(close, "}")):
             after = inner.next + 1
+            brace_close = close
             if (close->end > cv->mark):
                 cv->mark = close->end
         else:
@@ -1953,7 +1963,7 @@ static Parsed parse_case(Converter *cv, int i):
         const Tok *tok = code_at(cv, after)
         Parsed one
         NodeVec trivia
-        if (tok == NULL || tok_is(tok, "}") || tok_is(tok, "case") || tok_is(tok, "default")):
+        if (tok == NULL || tok_is(tok, "}") || is_case(cv, after)):
             break
         trivia = pull_trivia(cv, tok->start)
         nodes = vec_concat(cv->arena, &nodes, &trivia)
@@ -1972,6 +1982,19 @@ static Parsed parse_case(Converter *cv, int i):
         node->kids = nodes
         p.node = node
     }
+    if (brace_close != NULL):
+        const Tok *trail = comment_on_line_after(cv, brace_close)
+        if (trail != NULL && trail->line == brace_close->line):
+            Node *group = node_new(cv->arena, NK_GROUP)
+            Node *comment = node_kind_text(cv->arena, NK_COMMENT, str_make(trail->text, trail->len))
+            nodevec_push(cv->arena, &group->kids, p.node)
+            nodevec_push(cv->arena, &group->kids, comment)
+            p.node = group
+            p.next = after
+            p.end = trail->end
+            if (trail->end > cv->mark):
+                cv->mark = trail->end
+            return p
     p.next = after
     p.end = offset_after(cv, after)
     return p
@@ -2012,6 +2035,8 @@ static Parsed parse_control(Converter *cv, int i):
               p.next = stmt.next
               p.end = stmt.end
               return p
+    if (cv->hooks->bare_body && !tok_is(next_tok, "{")):
+        return bare_control(cv, i, close)
     body = parse_body(cv, close + 1)
     node = headed(cv, header, WHERE_INLINE, &body, str_empty())
     else_at = code_at(cv, body.next)
@@ -2041,12 +2066,40 @@ static Parsed parse_control(Converter *cv, int i):
         return p
     }
 
+static Parsed bare_control(Converter *cv, int i, int close):
+    const Tok *kw = code_at(cv, i)
+    int next = close + 1
+    Parsed p
+    if (tok_is(code_at(cv, next), ";")):
+        next++
+    else if (next < cv->ncode):
+        next = parse_stmt(cv, next).next
+    if (tok_is(code_at(cv, i), "if") && tok_is(code_at(cv, next), "else") && span_covering(cv, code_at(cv, next)->start) == NULL):
+        next = parse_else(cv, next).next
+    p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, kw == NULL ? 0 : kw->start, offset_after(cv, next))))
+    p.next = next
+    p.end = offset_after(cv, next)
+    return p
+
 static Parsed parse_else(Converter *cv, int i):
     const Tok *next = code_at(cv, i + 1)
     NodeVec between
     bool split
     Parsed p
     memset(&between, 0, sizeof between)
+    if (cv->hooks->bare_body && !tok_is(next, "{")):
+        const Tok *here = code_at(cv, i)
+        int end = i + 1
+        if (tok_is(next, "if")):
+            end = parse_control(cv, i + 1).next
+        else if (tok_is(next, ";")):
+            end = i + 2
+        else if (next != NULL):
+            end = parse_stmt(cv, i + 1).next
+        p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, here == NULL ? 0 : here->start, offset_after(cv, end))))
+        p.next = end
+        p.end = offset_after(cv, end)
+        return p
     if (next != NULL):
         between = pull_trivia(cv, next->start)
     split = vec_has_raw(&between)
@@ -2100,24 +2153,45 @@ static Parsed parse_else(Converter *cv, int i):
     }
 
 static Parsed parse_do(Converter *cv, int i):
-    BodyOut body = parse_body(cv, i + 1)
-    int next = body.next
-    Str follow = str_empty()
-    size_t end = body.end
-    Parsed p
-    if (tok_is(code_at(cv, next), "while")):
-        int open = find_paren(cv, next)
-        int close = open < 0 ? -1 : match_tok(cv, open, "(", ")")
-        if (close >= 0):
-            follow = str_trim(strip_semis(cv, next, close))
-            next = close + 1
-            if (tok_is(code_at(cv, next), ";")):
-                next++
-            end = offset_after(cv, next)
-    p.node = headed(cv, str_lit("do"), WHERE_INLINE, &body, follow)
-    p.next = next
-    p.end = end
-    return p
+    if (cv->hooks->bare_body && !tok_is(code_at(cv, i + 1), "{")):
+        const Tok *here = code_at(cv, i)
+        int next = i + 1
+        Parsed p
+        if (tok_is(code_at(cv, next), ";")):
+            next++
+        else if (next < cv->ncode):
+            next = parse_stmt(cv, next).next
+        if (tok_is(code_at(cv, next), "while")):
+            int open = find_paren(cv, next)
+            int close = open < 0 ? -1 : match_tok(cv, open, "(", ")")
+            if (close >= 0):
+                next = close + 1
+                if (tok_is(code_at(cv, next), ";")):
+                    next++
+        p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, here == NULL ? 0 : here->start, offset_after(cv, next))))
+        p.next = next
+        p.end = offset_after(cv, next)
+        return p
+    {
+        BodyOut body = parse_body(cv, i + 1)
+        int next = body.next
+        Str follow = str_empty()
+        size_t end = body.end
+        Parsed p
+        if (tok_is(code_at(cv, next), "while")):
+            int open = find_paren(cv, next)
+            int close = open < 0 ? -1 : match_tok(cv, open, "(", ")")
+            if (close >= 0):
+                follow = str_trim(strip_semis(cv, next, close))
+                next = close + 1
+                if (tok_is(code_at(cv, next), ";")):
+                    next++
+                end = offset_after(cv, next)
+        p.node = headed(cv, str_lit("do"), WHERE_INLINE, &body, follow)
+        p.next = next
+        p.end = end
+        return p
+    }
 
 static Parsed parse_try(Converter *cv, int i):
     BodyOut body = parse_body(cv, i + 1)
@@ -2172,6 +2246,8 @@ static BodyOut parse_body(Converter *cv, int i):
         body.end = cv->mark
         return body
     if (tok_is(code_at(cv, i), ";")):
+        if (cv->hooks->keep_empty):
+            nodevec_push(cv->arena, &body.nodes, node_text(cv->arena, str_lit(";")))
         body.next = i + 1
         body.end = offset_after(cv, i + 1)
         return body
@@ -2229,6 +2305,38 @@ static Parsed parse_open_brace(Converter *cv, int i):
         return p
     }
 
+static bool body_only_comments(NodeVec body):
+    size_t i
+    for (i = 0; i < body.len; i++):
+        if (body.items[i] == NULL || body.items[i]->kind != NK_COMMENT):
+            return false
+    return true
+
+static void mark_open(Converter *cv, MixVec *items):
+    const char *mark = cv->hooks->open_mark
+    Mix *last
+    const char *cut
+    if (mark == NULL):
+        return
+    if (items->len > 0 && !items->items[items->len - 1u].sexpr):
+        last = &items->items[items->len - 1u]
+        cut = last->text.s == NULL ? NULL : memchr(last->text.s, '/', last->text.n)
+        while (cut != NULL && (size_t)(cut - last->text.s) + 1u < last->text.n && cut[1] != '/'):
+            size_t used = (size_t)(cut - last->text.s) + 1u
+            cut = memchr(cut + 1, '/', last->text.n - used)
+        if (cut != NULL && (size_t)(cut - last->text.s) + 1u < last->text.n && cut[1] == '/'):
+            Str head = str_rtrim_ws(str_make(last->text.s, (size_t)(cut - last->text.s)))
+            Str tail = str_make(cut, last->text.n - (size_t)(cut - last->text.s))
+            last->text = str_join(cv->arena, str_join(cv->arena, str_join(cv->arena, head, str_lit(" ")), str_lit(mark)), str_join(cv->arena, str_lit(" "), tail))
+        else:
+            last->text = str_join(cv->arena, str_rtrim_ws(last->text), str_join(cv->arena, str_lit(" "), str_lit(mark)))
+    else:
+        Mix item
+        memset(&item, 0, sizeof item)
+        item.sexpr = false
+        item.text = str_lit(mark)
+        mixvec_push(cv->arena, items, item)
+
 static Parsed finish_colon(Converter *cv, int start, int brace):
     int close = match_tok(cv, brace, "{", "}")
     Parsed p
@@ -2240,30 +2348,19 @@ static Parsed finish_colon(Converter *cv, int start, int brace):
         p.end = offset_after(cv, brace + 1)
         return p
     {
-        Str header = header_text(cv, start, brace)
-        const Tok *prev_brace = code_at(cv, brace - 1)
-        bool is_enum = has_keyword(cv, start, brace, "enum")
-        || (cv->lang == LANG_ZIG && prev_brace != NULL && tok_is(prev_brace, "error"))
-        if (cv->lang == LANG_ZIG && header.n > 0):
-            size_t n = header.n
-            while (n > 0 && (header.s[n - 1u] == ' ' || header.s[n - 1u] == '\t')):
-                n--
-            if (n > 0 && header.s[n - 1u] == ':'):
-                n--
-                while (n > 0 && (header.s[n - 1u] == ' ' || header.s[n - 1u] == '\t')):
-                    n--
-                header = str_make(header.s, n)
+        Str header = rewrite(cv, cv->hooks->header, header_text(cv, start, brace))
+        bool is_enum = cv->hooks->enum_body != NULL ? cv->hooks->enum_body(&cv->view, start, brace) : has_keyword(cv, start, brace, "enum")
+        if (is_enum && cv->hooks->open_mark != NULL && !tok_is(code_at(cv, close - 1), ",")):
+            header = str_join(cv->arena, str_rtrim_ws(header), str_lit(" /*offside:comma*/"))
         NodeVec lead = lead_in(cv, brace)
         NodeVec body
         int next = close + 1
-        bool aggregate = cv->lang == LANG_C && has_aggregate(cv, start, brace)
+        bool aggregate = cv->hooks->aggregate != NULL && cv->hooks->aggregate(&cv->view, start, brace)
         Str tail = str_empty()
         ColonWhere where
         Node *node
         memset(&body, 0, sizeof body)
-        if (cv->lang == LANG_ZIG && tok_is(code_at(cv, next), ",")):
-            next++
-        if (cv->lang == LANG_KOTLIN && kotlin_enum_constant(cv, brace) && tok_is(code_at(cv, next), ",")):
+        if (cv->hooks->drop_after != NULL && cv->hooks->drop_after(&cv->view, start, brace, code_at(cv, next))):
             next++
         if (is_enum && list_body(cv, brace, close)):
             NodeVec items = enum_items(cv, brace, close)
@@ -2278,6 +2375,13 @@ static Parsed finish_colon(Converter *cv, int start, int brace):
                 next = semi + 1
         else if (aggregate && tok_is(code_at(cv, next), ";")):
             next++
+        if (cv->hooks->keep_empty && !is_enum && body_only_comments(body)):
+            int semi = aggregate && tok_is(code_at(cv, close + 1), ";") ? close + 1 : close
+            Str braces = src_slice(cv, cv->code[brace].start, cv->code[semi].end)
+            p.node = node_text(cv->arena, str_join(cv->arena, str_join(cv->arena, str_rtrim_ws(header), str_lit(" ")), braces))
+            p.next = next
+            p.end = offset_after(cv, next)
+            return p
         where = colon_where(cv, brace, header)
         node = node_new(cv->arena, NK_COLON)
         node->text = header
@@ -2308,12 +2412,13 @@ static Parsed parse_general(Converter *cv, int i):
             break
         if (tok_is(tok, "}") && paren == 0 && bracket == 0):
             break
-        if ((tok_is(tok, "case") || tok_is(tok, "default")) && paren == 0 && bracket == 0 && j > i):
+        if (paren == 0 && bracket == 0 && j > i && is_case(cv, j)):
             break
-        if (cv->lang != LANG_ZIG && cv->lang != LANG_KOTLIN && j > i && paren == 0 && bracket == 0
-                && (is_control_tok(tok) || tok_is(tok, "else") || tok_is(tok, "do") || tok_is(tok, "try") || tok_is(tok, "finally"))):
+        if (cv->hooks->control_breaks && j > i && paren == 0 && bracket == 0
+                && (is_control_tok(tok) || tok_is(tok, "else") || tok_is(tok, "do") || tok_is(tok, "try") || tok_is(tok, "finally"))
+                && !(cv->hooks->control_joins != NULL && cv->hooks->control_joins(&cv->view, j, i))):
                     break
-        if (cv->lang == LANG_KOTLIN && j > i && paren == 0 && bracket == 0 && kotlin_line_break(cv, j, i)):
+        if (cv->hooks->line_break != NULL && j > i && paren == 0 && bracket == 0 && cv->hooks->line_break(&cv->view, j, i)):
             break
         if (tok_is(tok, "|")):
             if (in_payload):
@@ -2322,7 +2427,7 @@ static Parsed parse_general(Converter *cv, int i):
                 const Tok *before = code_at(cv, j - 1)
                 if (before != NULL && (tok_is(before, ")") || tok_is(before, "catch") || tok_is(before, "else"))):
                     in_payload = true
-        if (cv->lang == LANG_C && tok_is(tok, "{") && j > 0 && tok_is(code_at(cv, j - 1), "(")):
+        if (cv->hooks->statement_expr && tok_is(tok, "{") && j > 0 && tok_is(code_at(cv, j - 1), "(")):
             const Tok *open = tok
             SeqOut inner
             int after
@@ -2370,7 +2475,7 @@ static Parsed parse_general(Converter *cv, int i):
             saw_eq = true
         else if (tok_is(tok, "{") && paren == 0 && bracket == 0):
             BraceRole role = brace_role(cv, j)
-            bool kr = cv->lang != LANG_ZIG && cv->lang != LANG_KOTLIN && !saw_eq && fn_close >= 0 && j > fn_close + 1 && kr_body(cv, fn_close, j)
+            bool kr = cv->hooks->kr_body && !saw_eq && fn_close >= 0 && j > fn_close + 1 && kr_body(cv, fn_close, j)
             if (role == ROLE_COLON || kr):
                 Parsed colon
                 if (items.len == 0):
@@ -2398,7 +2503,7 @@ static Parsed parse_general(Converter *cv, int i):
                 j = close + 1
                 continue
             }
-        else if (cv->lang == LANG_ZIG && tok_is(tok, ",") && paren == 0 && bracket == 0 && !in_payload && zig_comma_ends(cv, j)):
+        else if (cv->hooks->comma_ends != NULL && tok_is(tok, ",") && paren == 0 && bracket == 0 && !in_payload && cv->hooks->comma_ends(&cv->view, j)):
             NodeVec mixed
             push_text_item(cv, &items, chunk, j)
             mixed = mix_nodes(cv, &items)
@@ -2408,11 +2513,11 @@ static Parsed parse_general(Converter *cv, int i):
             return p
         else if (tok_is(tok, ";") && paren == 0 && bracket == 0):
             NodeVec mixed
-            if (cv->lang != LANG_KOTLIN && !saw_eq && fn_close >= 0 && j > fn_close + 1 && kr_decl(cv, fn_close, j) && kr_continues(cv, j)):
+            if (cv->hooks->kr_decl && !saw_eq && fn_close >= 0 && j > fn_close + 1 && kr_decl(cv, fn_close, j) && kr_continues(cv, j)):
                 j++
                 continue
             push_text_item(cv, &items, chunk, j - 1)
-            if (cv->lang == LANG_KOTLIN && kotlin_enum_semi(cv, j) && items.len > 0 && !items.items[items.len - 1u].sexpr):
+            if (cv->hooks->keep_semi != NULL && cv->hooks->keep_semi(&cv->view, j) && items.len > 0 && !items.items[items.len - 1u].sexpr):
                 Str last = str_rtrim_ws(items.items[items.len - 1u].text)
                 items.items[items.len - 1u].text = str_join(cv->arena, last, str_lit(";"))
             {
@@ -2435,6 +2540,7 @@ static Parsed parse_general(Converter *cv, int i):
             return p
         j++
     push_text_item(cv, &items, chunk, j - 1)
+    mark_open(cv, &items)
     p.node = unwrap_nodes(cv, mix_nodes(cv, &items))
     p.next = j
     p.end = offset_after(cv, j)
@@ -2448,29 +2554,25 @@ static Parsed parse_stmt(Converter *cv, int i):
         p.next = i
         p.end = cv->mark
         return p
-    if (tok_is(tok, "case") || tok_is(tok, "default")):
+    if (is_case(cv, i)):
         return parse_case(cv, i)
     if (is_label(cv, i)):
         return parse_label(cv, i)
+    if (cv->hooks->general != NULL && cv->hooks->general(cv->view.code, i)):
+        return parse_general(cv, i)
     if (is_control_tok(tok)):
-        if (cv->lang == LANG_ZIG):
-            return parse_general(cv, i)
         return parse_control(cv, i)
     if (tok_is(tok, "do")):
         return parse_do(cv, i)
     if (tok_is(tok, "try")):
-        if (cv->lang == LANG_ZIG):
-            return parse_general(cv, i)
         return parse_try(cv, i)
     if (tok_is(tok, "else")):
-        if (cv->lang == LANG_ZIG || (cv->lang == LANG_KOTLIN && tok_is(code_at(cv, i + 1), "->"))):
-            return parse_general(cv, i)
         return parse_else(cv, i)
     if (tok_is(tok, "finally")):
         return parse_finally(cv, i)
     if (tok_is(tok, ";")):
         const Tok *prev = code_at(cv, i - 1)
-        if (prev != NULL && has_directive_between(cv, prev->end, tok->start)):
+        if (cv->hooks->keep_empty || (prev != NULL && has_directive_between(cv, prev->end, tok->start))):
             p.node = node_text(cv->arena, str_lit(";"))
             p.next = i + 1
             p.end = tok->end
@@ -2524,7 +2626,7 @@ static Str make_indent_line(Arena *arena, size_t nspaces, Str rest):
     buf_free(&buf)
     return r
 
-static void reindent(Arena *arena, Str text, int indent, bool anchor_first, bool nest, StrVec *out):
+static void reindent(Arena *arena, Str text, int indent, bool anchor_first, bool nest, bool keep_relative, StrVec *out):
     Str cleaned
     size_t b
     size_t n
@@ -2653,7 +2755,7 @@ static void reindent(Arena *arena, Str text, int indent, bool anchor_first, bool
                 if ((size_t)ind > SIZE_MAX - extra || (size_t)ind + extra > SIZE_MAX - step):
                     rt_oom()
                 total = (size_t)ind + step + extra
-                if (nest && seen > 0 && base == 0 && w > 0):
+                if (nest && seen > 0 && base == 0 && (keep_relative ? w >= (size_t)ind : w > 0)):
                     size_t floor = (size_t)ind + step
                     total = w > floor ? w : floor
                 seen++
@@ -2684,10 +2786,12 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
             break
         case NK_RAW:
         case NK_COMMENT:
-            reindent(cv->arena, node->text, indent, false, false, out)
+            reindent(cv->arena, node->text, indent, false, false, false, out)
             break
         case NK_TEXT:
-            reindent(cv->arena, node->text, indent, false, node->nest, out)
+            reindent(cv->arena, node->text, indent, false,
+            node->nest && !(cv->hooks->flat_statement != NULL && cv->hooks->flat_statement(node->text.s == NULL ? "" : node->text.s, node->text.n)),
+            cv->lang == LANG_CPP, out)
             break
         case NK_GROUP:
             render_children(cv, &node->kids, indent, out)
@@ -2703,7 +2807,7 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
                 Str suffix
                 size_t k
                 memset(&pre, 0, sizeof pre)
-                reindent(cv->arena, node->text, indent, false, false, &pre)
+                reindent(cv->arena, node->text, indent, false, false, false, &pre)
                 if (pre.len == 0):
                     strvec_push(cv->arena, &pre, spaces_only(cv->arena, indent))
                 {
@@ -2726,7 +2830,7 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
                 StrVec lead
                 memset(&lines, 0, sizeof lines)
                 memset(&lead, 0, sizeof lead)
-                reindent(cv->arena, node->text, indent, true, false, &lines)
+                reindent(cv->arena, node->text, indent, true, false, false, &lines)
                 if (lines.len == 0):
                     strvec_push(cv->arena, &lines, spaces_only(cv->arena, indent))
                 if (node->has_lead):
@@ -2757,9 +2861,9 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
                     render_children(cv, &node->kids, body_at, out)
                 }
                 if (node->tail.n > 0):
-                    reindent(cv->arena, node->tail, indent, false, false, out)
+                    reindent(cv->arena, node->tail, indent, false, false, false, out)
                 if (node->follow.n > 0):
-                    reindent(cv->arena, node->follow, indent, false, false, out)
+                    reindent(cv->arena, node->follow, indent, false, false, false, out)
                 break
             }
         default:
@@ -2791,6 +2895,87 @@ static Str finish_lines(Arena *arena, const StrVec *lines):
     buf_free(&buf)
     return result
 
+static int view_match(void *ctx, int open, const char *left, const char *right):
+    return match_tok(ctx, open, left, right)
+
+static int view_match_back(void *ctx, int close, const char *right, const char *left):
+    return match_back(ctx, close, right, left)
+
+static bool view_has_keyword(void *ctx, int from, int to, const char *word):
+    return has_keyword(ctx, from, to, word)
+
+static bool view_has_aggregate(void *ctx, int from, int brace):
+    return has_aggregate(ctx, from, brace)
+
+static bool view_directive_between(void *ctx, size_t from, size_t to):
+    return has_directive_between(ctx, from, to)
+
+bool spaced_base_label(TokSpan code, int index):
+    const Tok *tok = span_at(code, index)
+    return tok != NULL && tok->kind == TOK_IDENT && span_is(code, index + 1, ":")
+
+bool spaced_no_label(TokSpan code, int index):
+    (void)code
+    (void)index
+    return false
+
+bool spaced_c_aggregate(const HostView *view, int start, int brace):
+    return view->has_aggregate(view->ctx, start, brace)
+
+bool spaced_zig_general(TokSpan code, int index):
+    const Tok *tok = span_at(code, index)
+    return is_control_tok(tok) || tok_is(tok, "try") || tok_is(tok, "else")
+
+bool spaced_zig_comma_ends(const HostView *view, int index):
+    return zig_comma_ends(view->ctx, index)
+
+const char *spaced_zig_header(Arena *arena, const char *text, size_t n, size_t *out_n):
+    size_t k = n
+    (void)arena
+    *out_n = n
+    if (n == 0):
+        return text
+    while (k > 0 && (text[k - 1u] == ' ' || text[k - 1u] == '\t')):
+        k--
+    if (k > 0 && text[k - 1u] == ':'):
+        k--
+        while (k > 0 && (text[k - 1u] == ' ' || text[k - 1u] == '\t')):
+            k--
+        *out_n = k
+    return text
+
+bool spaced_zig_enum_body(const HostView *view, int start, int brace):
+    return view->has_keyword(view->ctx, start, brace, "enum") || span_is(view->code, brace - 1, "error")
+
+bool spaced_zig_drop_after(const HostView *view, int start, int brace, const Tok *next):
+    (void)view
+    (void)start
+    (void)brace
+    return tok_is(next, ",")
+
+BraceRole spaced_zig_brace(const HostView *view, int index):
+    return zig_brace(view->ctx, index)
+
+bool spaced_kotlin_general(TokSpan code, int index):
+    return span_is(code, index, "else") && span_is(code, index + 1, "->")
+
+bool spaced_kotlin_line_break(const HostView *view, int index, int start):
+    return kotlin_line_break(view->ctx, index, start)
+
+bool spaced_kotlin_keep_semi(const HostView *view, int index):
+    return kotlin_enum_semi(view->ctx, index)
+
+bool spaced_kotlin_drop_after(const HostView *view, int start, int brace, const Tok *next):
+    (void)start
+    return kotlin_enum_constant(view->ctx, brace) && tok_is(next, ",")
+
+bool spaced_kotlin_list_break(const HostView *view, int index):
+    const Tok *next = span_at(view->code, index + 1)
+    return span_is(view->code, index, ";") && next != NULL && next->kind == TOK_KEYWORD
+
+BraceRole spaced_kotlin_brace(const HostView *view, int index):
+    return kotlin_brace(view->ctx, index)
+
 static void converter_init(Converter *cv, Arena *arena, LangId lang, const LexOut *lexed):
     int i
     int ncode = 0
@@ -2798,6 +2983,7 @@ static void converter_init(Converter *cv, Arena *arena, LangId lang, const LexOu
     memset(cv, 0, sizeof *cv)
     cv->arena = arena
     cv->lang = lang
+    cv->hooks = &profile_get(lang)->hooks->spaced
     cv->source = lexed->source == NULL ? "" : lexed->source
     cv->sourcelen = lexed->source == NULL ? 0 : lexed->sourcelen
     if (lexed->ntokens > (size_t)INT_MAX):
@@ -2817,6 +3003,13 @@ static void converter_init(Converter *cv, Arena *arena, LangId lang, const LexOu
         for (i = 0; i < cv->ntokens; i++):
             if (cv->tokens[i].kind != TOK_COMMENT && cv->tokens[i].kind != TOK_DIRECTIVE):
                 cv->code[w++] = cv->tokens[i]
+    cv->view.ctx = cv
+    cv->view.code = span_of(cv->code, (size_t)cv->ncode)
+    cv->view.match = view_match
+    cv->view.match_back = view_match_back
+    cv->view.has_keyword = view_has_keyword
+    cv->view.has_aggregate = view_has_aggregate
+    cv->view.directive_between = view_directive_between
 
 static Str converter_run(Converter *cv):
     SeqOut seq = parse_seq(cv, 0, false)
@@ -2827,6 +3020,27 @@ static Str converter_run(Converter *cv):
     memset(&lines, 0, sizeof lines)
     for (i = 0; i < all.len; i++):
         render_node(cv, all.items[i], 0, &lines)
+    if (cv->kept.len > 0):
+        Str done = finish_lines(cv->arena, &lines)
+        Buf buf
+        Str out
+        buf_init(&buf)
+        for (i = 0; i < done.n; i++):
+            if (done.s[i] == '\x01'):
+                size_t k = i + 1u
+                size_t at = 0
+                while (k < done.n && rt_is_digit(done.s[k])):
+                    at = at * 10u + (size_t)(done.s[k] - '0')
+                    k++
+                if (k > i + 1u && k < done.n && done.s[k] == '\x01' && at < cv->kept.len):
+                    buf_append(&buf, cv->kept.items[at].s, cv->kept.items[at].n)
+                    i = k
+                    continue
+            buf_putc(&buf, done.s[i])
+        out.n = buf.len
+        out.s = buf_arena(&buf, cv->arena)
+        buf_free(&buf)
+        return out
     return finish_lines(cv->arena, &lines)
 
 Result to_spaced(const char *source, size_t len, LangId lang):
@@ -2836,8 +3050,8 @@ Result to_spaced(const char *source, size_t len, LangId lang):
     Converter cv
     Str code
     memset(&result, 0, sizeof result)
-    if (lang == LANG_PASCAL):
-        return to_pascal_spaced(source, len)
+    if (profile_get(lang)->hooks->spaced.convert != NULL):
+        return profile_get(lang)->hooks->spaced.convert(source, len)
     arena = arena_new()
     lex_source(arena, source, len, profile_get(lang), &lexed)
     converter_init(&cv, arena, lang, &lexed)

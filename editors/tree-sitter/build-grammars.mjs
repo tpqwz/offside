@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const C_KEYWORDS = [
   "auto", "break", "case", "char", "const", "continue", "default", "do",
@@ -14,6 +15,22 @@ const C_KEYWORDS = [
   "__typeof_unqual__", "__auto_type", "__volatile__", "__inline__", "__restrict__",
   "__extension__", "__label__", "__thread", "__alignof__", "__alignof", "__complex__",
   "__real__", "__imag__", "__int128", "__signed__", "__unsigned__",
+];
+
+const CPP_KEYWORDS = [
+  "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+  "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+  "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+  "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+  "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+  "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+  "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+  "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+  "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+  "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+  "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", "override", "final",
+  "__asm__", "__attribute__", "__attribute", "__declspec", "__typeof__", "__extension__",
+  "__restrict__", "__restrict", "__int128", "__thread",
 ];
 
 const JAVA_KEYWORDS = [
@@ -83,6 +100,7 @@ const OPS = [
 
 const LANGS = [
   { name: "offsidec", label: "C", scope: "source.offside.c", exts: ["sc"], keywords: C_KEYWORDS, kind: "c" },
+  { name: "offsidecpp", label: "C++", scope: "source.offside.cpp", exts: ["scpp"], keywords: CPP_KEYWORDS, kind: "cpp" },
   { name: "offsidejava", label: "Java", scope: "source.offside.java", exts: ["sjava"], keywords: JAVA_KEYWORDS, kind: "c" },
   { name: "offsidejavascript", label: "JavaScript", scope: "source.offside.javascript", exts: ["sjs"], keywords: JS_KEYWORDS, kind: "js" },
   { name: "offsidepascal", label: "Pascal", scope: "source.offside.pascal", exts: ["spas"], keywords: PASCAL_KEYWORDS, kind: "pascal" },
@@ -139,6 +157,21 @@ function lexical(kind) {
     number: $ => token(choice(/0x[0-9A-Fa-f]+/, /\\d+(\\.\\d+)?([eE][+-]?\\d+)?/)),
     builtin: $ => token(/@[A-Za-z_][A-Za-z0-9_]*/),`;
   }
+  if (kind === "cpp") {
+    return `
+    string: $ => token(choice(
+      seq(optional(choice('u8', 'u', 'U', 'L')), 'R"', repeat(choice(/[^)]/, /\\)+[^)"]/)), ')"', optional(/[A-Za-z_][A-Za-z0-9_]*/)),
+      seq(optional(choice('u8', 'u', 'U', 'L')), '"', repeat(choice(/[^"\\\\\\n]/, /\\\\./)), '"', optional(/[A-Za-z_][A-Za-z0-9_]*/)),
+    )),
+    character: $ => token(seq(optional(choice('u8', 'u', 'U', 'L')), "'", repeat(choice(/[^'\\\\\\n]/, /\\\\./)), "'", optional(/[A-Za-z_][A-Za-z0-9_]*/))),
+    preproc: $ => token(seq('#', /[^\\n]*/)),
+    comment: $ => token(choice(
+      seq('//', /[^\\n]*/),
+      seq('/*', /[^*]*\\*+([^/*][^*]*\\*+)*/, '/'),
+    )),
+    number: $ => token(choice(/0[xX][0-9A-Fa-f']+[A-Za-z0-9_]*/, /0[bB][01']+[A-Za-z0-9_]*/, /\\d[0-9']*(\\.([0-9][0-9']*)?)?([eE][+-]?[0-9']+)?[A-Za-z0-9_]*/)),
+    builtin: $ => token(/@[A-Za-z_][A-Za-z0-9_]*/),`;
+  }
   if (kind === "kotlin") {
     return `
     string: $ => token(choice(
@@ -169,7 +202,7 @@ function grammar(lang) {
   const word = lang.kind === "pascal" ? "" : "word: $ => $.identifier,";
   const extraAtoms = lang.kind === "pascal"
     ? "$.directive,"
-    : lang.kind === "c"
+    : lang.kind === "c" || lang.kind === "cpp"
       ? "$.preproc,"
       : lang.kind === "zig"
         ? "$.line_string,"
@@ -203,7 +236,7 @@ module.exports = grammar({
       $.identifier,
       $.number,
       $.string,
-      ${lang.kind === "zig" || lang.kind === "c" || lang.kind === "js" || lang.kind === "kotlin" ? "$.character," : ""}
+      ${lang.kind === "zig" || lang.kind === "c" || lang.kind === "cpp" || lang.kind === "js" || lang.kind === "kotlin" ? "$.character," : ""}
       ${extraAtoms}
       $.builtin,
       $.operator,
@@ -232,11 +265,11 @@ function highlights(kind) {
     "(punctuation) @punctuation",
     "(identifier) @variable",
   ];
-  if (kind === "c" || kind === "js" || kind === "kotlin" || kind === "zig") lines.push("(character) @character");
+  if (kind === "c" || kind === "cpp" || kind === "js" || kind === "kotlin" || kind === "zig") lines.push("(character) @character");
   if (kind === "js") lines.push("(template) @string");
   if (kind === "zig") lines.push("(line_string) @string");
   if (kind === "pascal") lines.push("(directive) @keyword.directive");
-  if (kind === "c") lines.push("(preproc) @keyword.directive");
+  if (kind === "c" || kind === "cpp") lines.push("(preproc) @keyword.directive");
   return lines.join("\n") + "\n";
 }
 
@@ -248,7 +281,7 @@ const INDENTS = `[
 ] @indent.begin
 `;
 
-const root = "/tmp/offside-git/editors/tree-sitter";
+const root = dirname(fileURLToPath(import.meta.url));
 
 function write(path, text) {
   mkdirSync(dirname(path), { recursive: true });

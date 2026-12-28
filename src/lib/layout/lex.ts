@@ -1,3 +1,4 @@
+import type { Lexer } from "./hooks.ts";
 import type { LayoutNote, Profile, Tok, TokenKind } from "./types.ts";
 
 const MULTI = [
@@ -36,6 +37,8 @@ const MULTI = [
 ];
 
 export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: LayoutNote[] } {
+  const hooks = profile.hooks.lex;
+  const operators = hooks.operators ?? MULTI;
   const tokens: Tok[] = [];
   const notes: LayoutNote[] = [];
   let i = 0;
@@ -107,7 +110,7 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
     bump();
     bump();
     let depth = 1;
-    const nest = profile.id === "kotlin";
+    const nest = hooks.nestedComments;
     while (i < source.length && depth > 0) {
       if (nest && source[i] === "/" && source[i + 1] === "*") {
         depth++;
@@ -129,147 +132,6 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
     }
     notes.push({ line: from.line, message: "Unclosed block comment" });
     push("comment", from);
-  }
-
-  function identStart(ch: string | undefined): boolean {
-    return !!ch && /[A-Za-z_]/.test(ch);
-  }
-
-  function identPart(ch: string | undefined): boolean {
-    return !!ch && /[A-Za-z0-9_]/.test(ch);
-  }
-
-  function skipKotlinChar(): void {
-    if (source[i] !== "'") return;
-    bump();
-    if (source[i] === "\\") {
-      bump();
-      if (i < source.length && source[i] !== "\n") bump();
-    } else if (source[i] && source[i] !== "'" && source[i] !== "\n") {
-      bump();
-    }
-    if (source[i] === "'") bump();
-  }
-
-  function skipNestedComment(): void {
-    if (!(source[i] === "/" && source[i + 1] === "*")) return;
-    bump();
-    bump();
-    let depth = 1;
-    while (i < source.length && depth > 0) {
-      if (source[i] === "/" && source[i + 1] === "*") {
-        depth++;
-        bump();
-        bump();
-        continue;
-      }
-      if (source[i] === "*" && source[i + 1] === "/") {
-        depth--;
-        bump();
-        bump();
-        continue;
-      }
-      bump();
-    }
-  }
-
-  function skipKotlinInterpolation(): void {
-    if (source[i] !== "$") return;
-    bump();
-    if (source[i] === "{") {
-      bump();
-      let depth = 1;
-      while (i < source.length && depth > 0) {
-        if (source.startsWith('"""', i)) {
-          skipKotlinString(true);
-          continue;
-        }
-        if (source[i] === '"') {
-          skipKotlinString(false);
-          continue;
-        }
-        if (source[i] === "'") {
-          skipKotlinChar();
-          continue;
-        }
-        if (source[i] === "/" && source[i + 1] === "/") {
-          while (i < source.length && source[i] !== "\n") bump();
-          continue;
-        }
-        if (source[i] === "/" && source[i + 1] === "*") {
-          skipNestedComment();
-          continue;
-        }
-        if (source[i] === "{") {
-          depth++;
-          bump();
-          continue;
-        }
-        if (source[i] === "}") {
-          depth--;
-          bump();
-          continue;
-        }
-        bump();
-      }
-      return;
-    }
-    if (identStart(source[i])) {
-      bump();
-      while (identPart(source[i])) bump();
-    }
-  }
-
-  /** Consumes one Kotlin string at i, including `$` interpolations. */
-  function skipKotlinString(triple: boolean): boolean {
-    if (triple) {
-      if (!source.startsWith('"""', i)) return false;
-      bump();
-      bump();
-      bump();
-      while (i < source.length) {
-        if (source.startsWith('"""', i)) {
-          bump();
-          bump();
-          bump();
-          return true;
-        }
-        if (source[i] === "$") {
-          skipKotlinInterpolation();
-          continue;
-        }
-        bump();
-      }
-      return false;
-    }
-    if (source[i] !== '"') return false;
-    bump();
-    while (i < source.length) {
-      const c = source[i];
-      if (c === "\\") {
-        bump();
-        if (i < source.length && source[i] !== "\n") bump();
-        continue;
-      }
-      if (c === "\n") return false;
-      if (c === '"') {
-        bump();
-        return true;
-      }
-      if (c === "$") {
-        skipKotlinInterpolation();
-        continue;
-      }
-      bump();
-    }
-    return false;
-  }
-
-  function consumeKotlinString(): void {
-    const from = snapshot();
-    const closed = skipKotlinString(source.startsWith('"""', i));
-    if (!closed) notes.push({ line: from.line, message: "Unclosed string" });
-    push("string", from);
   }
 
   function consumeTemplate(): void {
@@ -392,12 +254,12 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
           bump();
           continue;
         }
-        if (profile.id !== "c" && profile.id !== "pascal" && ch === "_") {
+        if (hooks.digitSeparator === "_" && ch === "_") {
           bump();
           continue;
         }
         // C23 digit separator: 1'000, 0xFF'FF. A char literal cannot follow a digit without a boundary we already passed.
-        if (profile.id === "c" && ch === "'" && isDigit(source[i + 1] ?? "")) {
+        if (hooks.digitSeparator === "'" && ch === "'" && isDigit(source[i + 1] ?? "")) {
           bump();
           continue;
         }
@@ -405,7 +267,9 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
       }
     };
     eatDigits();
-    if (!hex && !bin && !oct && source[i] === "." && /[0-9]/.test(source[i + 1] ?? "")) {
+    if (hooks.numberSuffix === "cpp" && !hex && !bin && !oct && source[i] === "." && !/[0-9.]/.test(source[i + 1] ?? "")) {
+      bump();
+    } else if (!hex && !bin && !oct && source[i] === "." && /[0-9]/.test(source[i + 1] ?? "")) {
       bump();
       eatDigits();
     }
@@ -417,13 +281,15 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
         eatDigits();
       }
     }
-    if (profile.id === "c") {
+    if (hooks.numberSuffix === "cpp") {
+      while (i < source.length && /[A-Za-z0-9_]/.test(source[i] ?? "")) bump();
+    } else if (hooks.numberSuffix === "c") {
       const rest = source.slice(i);
       const suffix = /^(?:[uU]?[wW][bB]|[dD][fFlL]|[uU][lL]{1,2}|[lL]{1,2}[uU]?|[uU]|[lL]|[fF])/.exec(rest);
       if (suffix && !/[A-Za-z0-9_$]/.test(rest[suffix[0].length] ?? "")) {
         for (let k = 0; k < suffix[0].length; k++) bump();
       }
-    } else if (profile.id !== "zig") {
+    } else if (hooks.numberSuffix === "plain") {
       while (i < source.length && /[uUlLfFn]/.test(source[i] ?? "")) bump();
     }
     push("number", from);
@@ -447,147 +313,32 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
     return true;
   }
 
-  function consumePascalString(): void {
-    const from = snapshot();
-    bump();
-    while (i < source.length) {
-      if (source[i] === "'" && source[i + 1] === "'") {
-        bump();
-        bump();
-        continue;
-      }
-      if (source[i] === "'") {
-        bump();
-        break;
-      }
-      if (source[i] === "\n") {
-        notes.push({ line: from.line, message: "Unclosed string" });
-        break;
-      }
-      bump();
-    }
-    push("string", from);
-  }
-
-  function consumeNested(open: string, close: string, kind: "comment" | "directive"): void {
-    const from = snapshot();
-    for (let k = 0; k < open.length; k++) bump();
-    let depth = 1;
-    while (i < source.length && depth > 0) {
-      if (source.startsWith(open, i)) {
-        depth++;
-        for (let k = 0; k < open.length; k++) bump();
-        continue;
-      }
-      if (source.startsWith(close, i)) {
-        depth--;
-        for (let k = 0; k < close.length; k++) bump();
-        continue;
-      }
-      bump();
-    }
-    if (depth > 0) notes.push({ line: from.line, message: kind === "comment" ? "Unclosed comment" : "Unclosed directive" });
-    push(kind, from);
-  }
-
-  function consumeUntil(end: string, kind: "comment" | "directive"): void {
-    const from = snapshot();
-    while (i < source.length && !source.startsWith(end, i)) bump();
-    if (i >= source.length) notes.push({ line: from.line, message: kind === "comment" ? "Unclosed comment" : "Unclosed directive" });
-    else for (let k = 0; k < end.length; k++) bump();
-    push(kind, from);
-  }
-
-  function lexPascal(): boolean {
-    const c = source[i];
-    if (c === "^") {
-      const n = source[i + 1] ?? "";
-      const code = n.charCodeAt(0);
-      const ctrl = (code >= 64 && code <= 95) || (code >= 97 && code <= 122);
-      const continues = /[A-Za-z0-9_]/.test(source[i + 2] ?? "");
-      const prev = previousCode();
-      const deref = !!prev && (prev.kind === "ident" || prev.text === ")" || prev.text === "]" || prev.text === "^");
-      // `^M` / `^m` is a control character. `P^` and `^^` stay dereferences, `^Integer` stays a pointer type.
-      if (ctrl && !continues && !deref) {
-        const from = snapshot();
-        bump();
-        bump();
-        push("char", from);
-        return true;
-      }
-    }
-    if (c === "'") {
-      consumePascalString();
-      return true;
-    }
-    if (c === "{") {
-      const directive = source[i + 1] === "$" || source[i + 1] === "%";
-      if (directive) consumeUntil("}", "directive");
-      else consumeNested("{", "}", "comment");
-      return true;
-    }
-    if (c === "(" && source[i + 1] === "*") {
-      const directive = source[i + 2] === "$";
-      if (directive) consumeUntil("*)", "directive");
-      else consumeNested("(*", "*)", "comment");
-      return true;
-    }
-    if (c === "/" && source[i + 1] === "/") {
-      consumeLineComment();
-      return true;
-    }
-    if (c === "$" && /[0-9A-Fa-f]/.test(source[i + 1] ?? "")) {
+  let taking: { line: number; col: number; start: number } | null = null;
+  const cursor: Lexer = {
+    source,
+    get atBol() {
+      return atBol;
+    },
+    pos: () => i,
+    at: (offset = 0) => source[i + offset] ?? "",
+    starts: (text) => source.startsWith(text, i),
+    bump: (count = 1) => {
+      for (let k = 0; k < count; k++) bump();
+    },
+    take(kind, body, text) {
       const from = snapshot();
-      bump();
-      while (i < source.length && /[0-9A-Fa-f]/.test(source[i] ?? "")) bump();
-      push("number", from);
-      return true;
-    }
-    if (c === "%" && (source[i + 1] === "0" || source[i + 1] === "1")) {
-      const from = snapshot();
-      bump();
-      while (i < source.length && (source[i] === "0" || source[i] === "1")) bump();
-      push("number", from);
-      return true;
-    }
-    if (c === "&" && /[0-7]/.test(source[i + 1] ?? "")) {
-      const from = snapshot();
-      bump();
-      while (i < source.length && /[0-7]/.test(source[i] ?? "")) bump();
-      push("number", from);
-      return true;
-    }
-    if (c === "&" && /[A-Za-z_]/.test(source[i + 1] ?? "")) {
-      const from = snapshot();
-      bump();
-      while (i < source.length && /[A-Za-z0-9_]/.test(source[i] ?? "")) bump();
-      push("ident", from);
-      return true;
-    }
-    if (c === "#" && (source[i + 1] === "$" || source[i + 1] === "%" || /[0-9]/.test(source[i + 1] ?? ""))) {
-      const from = snapshot();
-      bump();
-      if (source[i] === "$") {
-        bump();
-        while (i < source.length && /[0-9A-Fa-f]/.test(source[i] ?? "")) bump();
-      } else if (source[i] === "%") {
-        bump();
-        while (i < source.length && (source[i] === "0" || source[i] === "1")) bump();
-      } else {
-        while (i < source.length && /[0-9]/.test(source[i] ?? "")) bump();
-      }
-      push("number", from);
-      return true;
-    }
-    return false;
-  }
-
-  function pushDigraph(text: string, width: number): void {
-    const from = snapshot();
-    for (let k = 0; k < width; k++) bump();
-    tokens.push({ kind: "punct", text, line: from.line, col: from.col, start: from.start, end: i });
-    atBol = false;
-  }
+      taking = from;
+      body();
+      taking = null;
+      push(kind, from);
+      if (text !== undefined) tokens[tokens.length - 1]!.text = text;
+    },
+    note(message) {
+      notes.push({ line: taking?.line ?? line, message });
+    },
+    previous: previousCode,
+    lineComment: consumeLineComment,
+  };
 
   while (i < source.length) {
     const c = source[i];
@@ -600,7 +351,7 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
       atBol = true;
       continue;
     }
-    if (atBol && profile.preprocessor && (c === "#" || (profile.id === "c" && source.startsWith("%:", i)))) {
+    if (atBol && profile.preprocessor && (c === "#" || (hooks.digraphDirective && source.startsWith("%:", i)))) {
       const from = snapshot();
       const digraph = c === "%";
       if (digraph) {
@@ -628,54 +379,19 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
       }
       continue;
     }
-    if (profile.id === "pascal" && lexPascal()) continue;
-    if (profile.id === "zig" && atBol && c === "\\" && source[i + 1] === "\\") {
-      const from = snapshot();
-      while (i < source.length && source[i] !== "\n") bump();
-      push("string", from);
-      continue;
-    }
-    if (profile.id === "zig" && c === "@") {
-      const from = snapshot();
-      bump();
-      if (source[i] === '"') {
-        bump();
-        while (i < source.length && source[i] !== "\n") {
-          if (source[i] === "\\") {
-            bump();
-            if (i < source.length && source[i] !== "\n") bump();
-            continue;
-          }
-          if (source[i] === '"') {
-            bump();
-            break;
-          }
-          bump();
-        }
-        push("ident", from);
-        continue;
-      }
-      if (/[A-Za-z_]/.test(source[i] ?? "")) {
-        while (i < source.length && /[A-Za-z0-9_]/.test(source[i] ?? "")) bump();
-        push("ident", from);
-        continue;
-      }
-    }
+    if (hooks.token?.(cursor)) continue;
     if (c === "/" && source[i + 1] === "/") {
       consumeLineComment();
       continue;
     }
-    if (profile.id !== "zig" && c === "/" && source[i + 1] === "*") {
+    if (hooks.blockComments && c === "/" && source[i + 1] === "*") {
       consumeBlockComment();
       continue;
     }
     if (profile.regex && c === "/" && canStartRegex()) {
       if (consumeRegex()) continue;
     }
-    if (profile.id === "kotlin" && c === '"') {
-      consumeKotlinString();
-      continue;
-    }
+    if (c === '"' && hooks.string?.(cursor)) continue;
     if (c === '"' || c === "'") {
       consumeString(c);
       continue;
@@ -689,20 +405,10 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
       push("template", from);
       continue;
     }
-    if (profile.id === "pascal" && c === '"') {
-      // Delphi/objfpc can use double quotes as string delimiters when {$mode} allows it. Treat them as strings.
+    if (/[A-Za-z_$]/.test(c) || (hooks.unicodeIdentStart && c.charCodeAt(0) > 127)) {
       const from = snapshot();
-      bump();
-      while (i < source.length && source[i] !== "\n" && source[i] !== '"') bump();
-      if (source[i] === '"') bump();
-      else notes.push({ line: from.line, message: "Unclosed string" });
-      push("string", from);
-      continue;
-    }
-    if (/[A-Za-z_$]/.test(c) || (profile.id !== "javascript" && c.charCodeAt(0) > 127)) {
-      const from = snapshot();
-      while (i < source.length && (/[A-Za-z0-9_$]/.test(source[i] ?? "") || (profile.id === "c" && source.startsWith("\\u", i)) || (profile.id === "c" && source.startsWith("\\U", i)) || ((source[i] ?? "").charCodeAt(0) > 127))) {
-        if (profile.id === "c" && (source.startsWith("\\u", i) || source.startsWith("\\U", i))) {
+      while (i < source.length && (/[A-Za-z0-9_$]/.test(source[i] ?? "") || (hooks.unicodeEscape && (source.startsWith("\\u", i) || source.startsWith("\\U", i))) || ((source[i] ?? "").charCodeAt(0) > 127))) {
+        if (hooks.unicodeEscape && (source.startsWith("\\u", i) || source.startsWith("\\U", i))) {
           const hexes = source[i + 1] === "u" ? 4 : 8;
           bump();
           bump();
@@ -712,7 +418,7 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
         bump();
       }
       const text = source.slice(from.start, i);
-      const key = profile.id === "pascal" ? text.toLowerCase() : text;
+      const key = hooks.foldCase ? text.toLowerCase() : text;
       push(profile.keywords.has(key) ? "keyword" : "ident", from);
       continue;
     }
@@ -720,53 +426,10 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
       consumeNumber();
       continue;
     }
-    if (profile.id === "c" && source.startsWith("%:%:", i)) {
-      pushDigraph("##", 4);
-      continue;
-    }
-    if (profile.id === "c" && source.startsWith("%:", i)) {
-      pushDigraph("#", 2);
-      continue;
-    }
-    if (profile.id === "c" && source.startsWith("<%", i)) {
-      pushDigraph("{", 2);
-      continue;
-    }
-    if (profile.id === "c" && source.startsWith("%>", i)) {
-      pushDigraph("}", 2);
-      continue;
-    }
-    if (profile.id === "c" && source.startsWith("<:", i)) {
-      pushDigraph("[", 2);
-      continue;
-    }
-    if (profile.id === "c" && source.startsWith(":>", i)) {
-      pushDigraph("]", 2);
-      continue;
-    }
+    if (hooks.punct?.(cursor)) continue;
     const from = snapshot();
-    if (profile.id === "kotlin" && source.startsWith("?:", i)) {
-      let k = i + 2;
-      while (source[k] === " " || source[k] === "\t") k++;
-      const end = k >= source.length || source[k] === "\n" || source[k] === "\r" || source.startsWith("//", k);
-      // `File?:` is a nullable type and the block colon. `a ?: b` is elvis.
-      if (!end) {
-        bump();
-        bump();
-        push("punct", from);
-        continue;
-      }
-    }
-    if (profile.id === "kotlin") {
-      const bang = source.startsWith("!is", i) ? "!is" : source.startsWith("!in", i) ? "!in" : "";
-      if (bang && !identPart(source[i + bang.length])) {
-        for (let k = 0; k < bang.length; k++) bump();
-        push("punct", from);
-        continue;
-      }
-    }
     const rest = source.slice(i, i + 4);
-    const op = MULTI.find((m) => rest.startsWith(m));
+    const op = operators.find((m) => rest.startsWith(m));
     if (op) {
       for (let k = 0; k < op.length; k++) bump();
       push("punct", from);

@@ -9,7 +9,8 @@ typedef enum LangId {
   LANG_JAVASCRIPT = 2,
   LANG_PASCAL = 3,
   LANG_ZIG = 4,
-  LANG_KOTLIN = 5
+  LANG_KOTLIN = 5,
+  LANG_CPP = 6
 } LangId;
 
 typedef enum TokenKind {
@@ -51,6 +52,8 @@ void note_init(NoteBuf *notes, Arena *arena);
 void note_push(NoteBuf *notes, int line, const char *message);
 void note_unshift(NoteBuf *notes, int line, const char *message);
 
+struct Hooks;
+
 typedef struct Profile {
   LangId id;
   const char *const *keywords;
@@ -60,6 +63,7 @@ typedef struct Profile {
   bool preprocessor;
   bool templates;
   bool regex;
+  const struct Hooks *hooks;
 } Profile;
 
 const Profile *profile_get(LangId lang);

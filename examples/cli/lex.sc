@@ -1,4 +1,4 @@
-#include "engine.h"
+#include "hooks.h"
 
 #include <string.h>
 
@@ -8,7 +8,7 @@ static const char *const MULTI[] = {
   "<<", ">>", "->", "::", ":=", "..",
 }
 
-typedef struct Lexer:
+struct Lexer:
     Arena *arena
     const char *src
     size_t n
@@ -21,7 +21,6 @@ typedef struct Lexer:
     size_t ntokens
     size_t tcap
     NoteBuf notes
-Lexer
 
 static char at(const Lexer *lx, size_t i):
     if (lx->src == NULL || i >= lx->n):
@@ -110,7 +109,7 @@ static void consume_block_comment(Lexer *lx):
     int col = lx->col
     size_t start = lx->i
     int depth = 1
-    bool nest = lx->profile->id == LANG_KOTLIN
+    bool nest = lx->profile->hooks->lex.nested_comments
     bump(lx)
     bump(lx)
     while (lx->i < lx->n && depth > 0):
@@ -416,10 +415,10 @@ static void eat_number_digits(Lexer *lx, bool hex, bool bin):
         if (number_digit(hex, bin, ch)):
             bump(lx)
             continue
-        if (lx->profile->id != LANG_C && lx->profile->id != LANG_PASCAL && ch == '_'):
+        if (lx->profile->hooks->lex.digit_separator == '_' && ch == '_'):
             bump(lx)
             continue
-        if (lx->profile->id == LANG_C && ch == '\'' && number_digit(hex, bin, at(lx, lx->i + 1u))):
+        if (lx->profile->hooks->lex.digit_separator == '\'' && ch == '\'' && number_digit(hex, bin, at(lx, lx->i + 1u))):
             bump(lx)
             continue
         break
@@ -437,7 +436,10 @@ static void consume_number(Lexer *lx):
         bump(lx)
         bump(lx)
     eat_number_digits(lx, hex, bin)
-    if (!hex && !bin && !oct && at(lx, lx->i) == '.' && rt_is_digit(at(lx, lx->i + 1u))):
+    if (lx->profile->hooks->lex.number_suffix == SUFFIX_CPP && !hex && !bin && !oct && at(lx, lx->i) == '.'
+          && !rt_is_digit(at(lx, lx->i + 1u)) && at(lx, lx->i + 1u) != '.'):
+              bump(lx)
+    else if (!hex && !bin && !oct && at(lx, lx->i) == '.' && rt_is_digit(at(lx, lx->i + 1u))):
         bump(lx)
         eat_number_digits(lx, false, false)
     if (!hex && !bin && (at(lx, lx->i) == 'e' || at(lx, lx->i) == 'E')):
@@ -447,11 +449,14 @@ static void consume_number(Lexer *lx):
             if (at(lx, lx->i) == '+' || at(lx, lx->i) == '-'):
                 bump(lx)
             eat_number_digits(lx, false, false)
-    if (lx->profile->id == LANG_C):
+    if (lx->profile->hooks->lex.number_suffix == SUFFIX_CPP):
+        while (lx->i < lx->n && ident_part(at(lx, lx->i))):
+            bump(lx)
+    else if (lx->profile->hooks->lex.number_suffix == SUFFIX_C):
         suffix = c_number_suffix(lx->src + lx->i, lx->n - lx->i)
         for (k = 0; k < suffix; k++):
             bump(lx)
-    else if (lx->profile->id != LANG_ZIG):
+    else if (lx->profile->hooks->lex.number_suffix == SUFFIX_PLAIN):
         while (lx->i < lx->n):
             char ch = at(lx, lx->i)
             if (ch != 'u' && ch != 'U' && ch != 'l' && ch != 'L' && ch != 'f' && ch != 'F' && ch != 'n'):
@@ -542,7 +547,7 @@ static void consume_until(Lexer *lx, const char *end, TokenKind kind):
             bump(lx)
     push_tok(lx, kind, line, col, start)
 
-static bool lex_pascal(Lexer *lx):
+bool lex_pascal_token(Lexer *lx):
     char ch = at(lx, lx->i)
     if (ch == '^'):
         unsigned char nch = (unsigned char)at(lx, lx->i + 1u)
@@ -648,9 +653,105 @@ static void push_digraph(Lexer *lx, const char *text, size_t width):
     tok->text = arena_cstr(lx->arena, text)
     tok->len = strlen(text)
 
+const char *lexer_source(const Lexer *lx):
+    return lx->src
+size_t lexer_length(const Lexer *lx):
+    return lx->n
+size_t lexer_pos(const Lexer *lx):
+    return lx->i
+char lexer_at(const Lexer *lx, size_t i):
+    return at(lx, i)
+bool lexer_at_bol(const Lexer *lx):
+    return lx->at_bol
+int lexer_line(const Lexer *lx):
+    return lx->line
+int lexer_col(const Lexer *lx):
+    return lx->col
+
+void lexer_bump(Lexer *lx, size_t count):
+    size_t k
+    for (k = 0; k < count && lx->i < lx->n; k++):
+        bump(lx)
+
+void lexer_push(Lexer *lx, TokenKind kind, int line, int col, size_t start):
+    push_tok(lx, kind, line, col, start)
+
+void lexer_note(Lexer *lx, int line, const char *message):
+    note(lx, line, message)
+
+bool lex_zig_token(Lexer *lx):
+    int line = lx->line
+    int col = lx->col
+    size_t start = lx->i
+    char ch = at(lx, lx->i)
+    if (lx->at_bol && ch == '\\' && at(lx, lx->i + 1u) == '\\'):
+        while (lx->i < lx->n && at(lx, lx->i) != '\n'):
+            bump(lx)
+        push_tok(lx, TOK_STRING, line, col, start)
+        return true
+    if (ch == '@'):
+        bump(lx)
+        if (at(lx, lx->i) == '"'):
+            bump(lx)
+            while (lx->i < lx->n && at(lx, lx->i) != '\n'):
+                if (at(lx, lx->i) == '\\'):
+                    bump(lx)
+                    if (lx->i < lx->n && at(lx, lx->i) != '\n'):
+                        bump(lx)
+                    continue
+                if (at(lx, lx->i) == '"'):
+                    bump(lx)
+                    break
+                bump(lx)
+            push_tok(lx, TOK_IDENT, line, col, start)
+            return true
+        if (rt_is_alpha(at(lx, lx->i)) || at(lx, lx->i) == '_'):
+            while (lx->i < lx->n && (rt_is_alnum(at(lx, lx->i)) || at(lx, lx->i) == '_')):
+                bump(lx)
+            push_tok(lx, TOK_IDENT, line, col, start)
+            return true
+    return false
+
+bool lex_kotlin_string(Lexer *lx):
+    consume_kotlin_string(lx)
+    return true
+
+bool lex_c_punct(Lexer *lx):
+    static const char *const from[] = { "%:%:", "%:", "<%", "%>", "<:", ":>" }
+    static const char *const to[] = { "##", "#", "{", "}", "[", "]" }
+    size_t k
+    for (k = 0; k < sizeof from / sizeof from[0]; k++):
+        if (starts_at(lx, lx->i, from[k])):
+            push_digraph(lx, to[k], strlen(from[k]))
+            return true
+    return false
+
+bool lex_kotlin_punct(Lexer *lx):
+    int line = lx->line
+    int col = lx->col
+    size_t start = lx->i
+    if (starts_at(lx, lx->i, "?:")):
+        size_t k = lx->i + 2u
+        while (k < lx->n && (lx->src[k] == ' ' || lx->src[k] == '\t')):
+            k++
+        if (!(k >= lx->n || lx->src[k] == '\n' || lx->src[k] == '\r' || (k + 1u < lx->n && lx->src[k] == '/' && lx->src[k + 1u] == '/'))):
+            bump(lx)
+            bump(lx)
+            push_tok(lx, TOK_PUNCT, line, col, start)
+            return true
+    if (starts_at(lx, lx->i, "!is") || starts_at(lx, lx->i, "!in")):
+        if (!ident_part(at(lx, lx->i + 3u))):
+            lexer_bump(lx, 3u)
+            push_tok(lx, TOK_PUNCT, line, col, start)
+            return true
+    return false
+
 void lex_source(Arena *arena, const char *source, size_t len, const Profile *profile, LexOut *out):
     Lexer lx
     size_t norm_len = 0
+    const LexHooks *hooks = &profile->hooks->lex
+    const char *const *ops = hooks->operators != NULL ? hooks->operators : MULTI
+    size_t nops = hooks->operators != NULL ? hooks->noperators : sizeof MULTI / sizeof MULTI[0]
     memset(&lx, 0, sizeof lx)
     memset(out, 0, sizeof *out)
     lx.arena = arena
@@ -670,7 +771,7 @@ void lex_source(Arena *arena, const char *source, size_t len, const Profile *pro
             bump(&lx)
             lx.at_bol = true
             continue
-        if (lx.at_bol && profile->preprocessor && (ch == '#' || (profile->id == LANG_C && starts_at(&lx, lx.i, "%:")))):
+        if (lx.at_bol && profile->preprocessor && (ch == '#' || (hooks->digraph_directive && starts_at(&lx, lx.i, "%:")))):
             int line = lx.line
             int col = lx.col
             size_t start = lx.i
@@ -697,51 +798,18 @@ void lex_source(Arena *arena, const char *source, size_t len, const Profile *pro
                     last->text = arena_join(lx.arena, "#", 1u, last->text + 2, last->len - 2u)
                     last->len = 1u + (last->len - 2u)
             continue
-        if (profile->id == LANG_PASCAL && lex_pascal(&lx)):
+        if (hooks->token != NULL && hooks->token(&lx)):
             continue
-        if (profile->id == LANG_ZIG && lx.at_bol && ch == '\\' && at(&lx, lx.i + 1u) == '\\'):
-            int line = lx.line
-            int col = lx.col
-            size_t start = lx.i
-            while (lx.i < lx.n && at(&lx, lx.i) != '\n'):
-                bump(&lx)
-            push_tok(&lx, TOK_STRING, line, col, start)
-            continue
-        if (profile->id == LANG_ZIG && ch == '@'):
-            int line = lx.line
-            int col = lx.col
-            size_t start = lx.i
-            bump(&lx)
-            if (at(&lx, lx.i) == '"'):
-                bump(&lx)
-                while (lx.i < lx.n && at(&lx, lx.i) != '\n'):
-                    if (at(&lx, lx.i) == '\\'):
-                        bump(&lx)
-                        if (lx.i < lx.n && at(&lx, lx.i) != '\n'):
-                            bump(&lx)
-                        continue
-                    if (at(&lx, lx.i) == '"'):
-                        bump(&lx)
-                        break
-                    bump(&lx)
-                push_tok(&lx, TOK_IDENT, line, col, start)
-                continue
-            if (rt_is_alpha(at(&lx, lx.i)) || at(&lx, lx.i) == '_'):
-                while (lx.i < lx.n && (rt_is_alnum(at(&lx, lx.i)) || at(&lx, lx.i) == '_')):
-                    bump(&lx)
-                push_tok(&lx, TOK_IDENT, line, col, start)
-                continue
         if (ch == '/' && at(&lx, lx.i + 1u) == '/'):
             consume_line_comment(&lx)
             continue
-        if (profile->id != LANG_ZIG && ch == '/' && at(&lx, lx.i + 1u) == '*'):
+        if (hooks->block_comments && ch == '/' && at(&lx, lx.i + 1u) == '*'):
             consume_block_comment(&lx)
             continue
         if (profile->regex && ch == '/' && can_start_regex(&lx)):
             if (consume_regex(&lx)):
                 continue
-        if (profile->id == LANG_KOTLIN && ch == '"'):
-            consume_kotlin_string(&lx)
+        if (ch == '"' && hooks->string != NULL && hooks->string(&lx)):
             continue
         if (ch == '"' || ch == '\''):
             consume_string(&lx, ch)
@@ -755,7 +823,7 @@ void lex_source(Arena *arena, const char *source, size_t len, const Profile *pro
                 note(&lx, line, "Unclosed template")
             push_tok(&lx, TOK_TEMPLATE, line, col, start)
             continue
-        if (rt_is_alpha(ch) || ch == '_' || ch == '$' || (profile->id != LANG_JAVASCRIPT && (unsigned char)ch > 127u)):
+        if (rt_is_alpha(ch) || ch == '_' || ch == '$' || (hooks->unicode_ident_start && (unsigned char)ch > 127u)):
             int line = lx.line
             int col = lx.col
             size_t start = lx.i
@@ -766,8 +834,8 @@ void lex_source(Arena *arena, const char *source, size_t len, const Profile *pro
             while (lx.i < lx.n):
                 char cur = at(&lx, lx.i)
                 if (rt_is_alnum(cur) || cur == '_' || cur == '$' || (unsigned char)cur > 127u
-                            || (profile->id == LANG_C && (starts_at(&lx, lx.i, "\\u") || starts_at(&lx, lx.i, "\\U")))):
-                                if (profile->id == LANG_C && (starts_at(&lx, lx.i, "\\u") || starts_at(&lx, lx.i, "\\U"))):
+                            || (hooks->unicode_escape && (starts_at(&lx, lx.i, "\\u") || starts_at(&lx, lx.i, "\\U")))):
+                                if (hooks->unicode_escape && (starts_at(&lx, lx.i, "\\u") || starts_at(&lx, lx.i, "\\U"))):
                                     int hexes = at(&lx, lx.i + 1u) == 'u' ? 4 : 8
                                     int h
                                     bump(&lx)
@@ -780,7 +848,7 @@ void lex_source(Arena *arena, const char *source, size_t len, const Profile *pro
                 break
             text = lx.src + start
             tlen = lx.i - start
-            if (profile->id == LANG_PASCAL):
+            if (hooks->fold_case):
                 key = arena_lower(lx.arena, text, tlen)
             else:
                 key = text
@@ -790,23 +858,7 @@ void lex_source(Arena *arena, const char *source, size_t len, const Profile *pro
         if (rt_is_digit(ch) || (ch == '.' && rt_is_digit(at(&lx, lx.i + 1u)))):
             consume_number(&lx)
             continue
-        if (profile->id == LANG_C && starts_at(&lx, lx.i, "%:%:")):
-            push_digraph(&lx, "##", 4u)
-            continue
-        if (profile->id == LANG_C && starts_at(&lx, lx.i, "%:")):
-            push_digraph(&lx, "#", 2u)
-            continue
-        if (profile->id == LANG_C && starts_at(&lx, lx.i, "<%")):
-            push_digraph(&lx, "{", 2u)
-            continue
-        if (profile->id == LANG_C && starts_at(&lx, lx.i, "%>")):
-            push_digraph(&lx, "}", 2u)
-            continue
-        if (profile->id == LANG_C && starts_at(&lx, lx.i, "<:")):
-            push_digraph(&lx, "[", 2u)
-            continue
-        if (profile->id == LANG_C && starts_at(&lx, lx.i, ":>")):
-            push_digraph(&lx, "]", 2u)
+        if (hooks->punct != NULL && hooks->punct(&lx)):
             continue
         {
             int line = lx.line
@@ -814,27 +866,10 @@ void lex_source(Arena *arena, const char *source, size_t len, const Profile *pro
             size_t start = lx.i
             size_t m
             bool matched = false
-            if (profile->id == LANG_KOTLIN && starts_at(&lx, lx.i, "?:")):
-                size_t k = lx.i + 2u
-                while (k < lx.n && (lx.src[k] == ' ' || lx.src[k] == '\t')):
-                    k++
-                if (!(k >= lx.n || lx.src[k] == '\n' || lx.src[k] == '\r' || (k + 1u < lx.n && lx.src[k] == '/' && lx.src[k + 1u] == '/'))):
-                    bump(&lx)
-                    bump(&lx)
-                    push_tok(&lx, TOK_PUNCT, line, col, start)
-                    continue
-            if (profile->id == LANG_KOTLIN && (starts_at(&lx, lx.i, "!is") || starts_at(&lx, lx.i, "!in"))):
-                size_t bn = starts_at(&lx, lx.i, "!is") ? 3u : 3u
-                if (!ident_part(at(&lx, lx.i + bn))):
+            for (m = 0; m < nops; m++):
+                if (starts_at(&lx, lx.i, ops[m])):
                     size_t k
-                    for (k = 0; k < bn; k++):
-                        bump(&lx)
-                    push_tok(&lx, TOK_PUNCT, line, col, start)
-                    continue
-            for (m = 0; m < sizeof MULTI / sizeof MULTI[0]; m++):
-                if (starts_at(&lx, lx.i, MULTI[m])):
-                    size_t k
-                    size_t mn = strlen(MULTI[m])
+                    size_t mn = strlen(ops[m])
                     for (k = 0; k < mn; k++):
                         bump(&lx)
                     push_tok(&lx, TOK_PUNCT, line, col, start)

@@ -2,12 +2,12 @@
 OFFSIDE ?= ../../c/build/offside
 BUILD := build
 WARN := -std=c11 -O2 -Wall -Wextra
-UNITS := rt engine lang lex host layout pascal spaced main
+UNITS := rt engine lang cpp lex host layout pascal spaced main
 
 .PHONY: all clean
 all: $(BUILD)/offside
 
-$(BUILD)/offside: $(addprefix $(BUILD)/,$(addsuffix .c,$(UNITS))) $(BUILD)/engine.h $(BUILD)/rt.h
+$(BUILD)/offside: $(addprefix $(BUILD)/,$(addsuffix .c,$(UNITS))) $(BUILD)/engine.h $(BUILD)/hooks.h $(BUILD)/rt.h
 	$(CC) $(WARN) -I$(BUILD) -o $@ $(filter %.c,$^)
 
 $(BUILD)/%.c: %.sc $(OFFSIDE)
