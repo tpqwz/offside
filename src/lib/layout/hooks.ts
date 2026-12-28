@@ -103,6 +103,10 @@ export interface LayoutHooks {
   frame?(code: Tok[], shape: FrameShape, top: FrameKind | undefined, inherited: boolean): void;
   /** A block opened inside an initializer. */
   hidesInit?(code: Tok[]): boolean;
+  /** This header opens a frame that closes with `@end` and no brace. */
+  endFrame?(code: Tok[]): boolean;
+  /** The next line starts a new statement even if it begins with `-` or `+`. */
+  breaks?(code: Tok[], ahead: Tok[], statement: Tok[]): boolean;
 }
 
 export type BraceRole = "init" | "expr" | "colon" | "keep";
@@ -155,6 +159,10 @@ export interface SpacedHooks {
   keepEmpty?: boolean;
   /** Mark a statement the host left without a semicolon. */
   openMark?: string;
+  /** Map a host keyword onto the shared statement kind (`@try` → `try`). */
+  stmtKind?(text: string): string;
+  /** This token starts an `@interface`, `@implementation`, or `@protocol` frame. */
+  endFrame?(code: Tok[], index: number): boolean;
 }
 
 export interface Hooks {

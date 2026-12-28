@@ -25,6 +25,10 @@ const KNOWN = [
   "box.cc",
   "box.hpp",
   "box.hpp.scpp",
+  "counter.sm",
+  "counter.m",
+  "counter.mm",
+  "counter.mm.sm",
 ];
 
 describe("file names", () => {
@@ -56,6 +60,13 @@ describe("file names", () => {
     assert.equal(outputName("box.cpp", "cpp", false, ""), "box.scpp");
     assert.equal(outputName("box.hpp.scpp", "cpp", true, ""), "box.hpp");
     assert.equal(outputName("box.hpp", "cpp", false, ""), "box.hpp.scpp");
+  });
+
+  it("pairs spaced Objective-C with host .m and .mm", () => {
+    assert.equal(outputName("counter.sm", "objc", true, ""), "counter.m");
+    assert.equal(outputName("counter.m", "objc", false, ""), "counter.sm");
+    assert.equal(outputName("counter.mm.sm", "objc", true, ""), "counter.mm");
+    assert.equal(outputName("counter.mm", "objc", false, ""), "counter.mm.sm");
   });
 
   it("pairs the other five dialects", () => {

@@ -17,8 +17,8 @@ offside run <file> [program args] [-- <compiler args>] [-- <program args>]
 offside emit <file> [--plain] [--spaced] [--map <file>]
 offside space <file>
 
-  .sc .scpp .sjava .sjs .spas .szig .skt    spaced source
-  .c .h .cpp .hpp .java .js .zig .kt       host C, C++, Java, JavaScript, Zig, Kotlin
+  .sc .scpp .sm .sjava .sjs .spas .szig .skt    spaced source
+  .c .h .cpp .hpp .m .mm .java .js .zig .kt    host C, C++, Objective-C, Java, JavaScript, Zig, Kotlin
   .pas .pp .lpr .dpr .inc    host Pascal
 
   offside run hello.sc -- -O2
@@ -28,7 +28,7 @@ offside space <file>
   offside run demo.szig
   offside run demo.skt
 
-  --lang c|cpp|java|javascript|pascal|zig|kotlin   ignore the extension
+  --lang c|cpp|objc|java|javascript|pascal|zig|kotlin   ignore the extension
   --spaced                   host extension, spaced dialect (emit and run)
   --map <file>               write "host-line spaced-line" pairs (emit)
   --cc <compiler>            C compiler, else tcc or cc
@@ -43,6 +43,7 @@ offside space <file>
 
   C: tcc defaults to -std=c99. gcc and clang default to -std=gnu2x.
   C++: g++ or clang++ with -std=c++20. OFFSIDE_CXX, CXX, or --cc picks the compiler.
+  Objective-C: clang. OFFSIDE_OBJC or --cc picks the compiler. .mm keeps the Objective-C++ host form.
   Pascal: Free Pascal (ppcx64). FPC or OFFSIDE_FPC picks the compiler.
   Zig: zig run. OFFSIDE_ZIG or --cc picks the compiler.
   Kotlin: kotlinc, then java -jar. OFFSIDE_KOTLIN or --cc picks kotlinc.
@@ -110,7 +111,7 @@ export function parseArgs(args: string[]): { ok: true; plan: Plan } | { ok: fals
     }
     if (arg === "--lang" || arg === "-l") {
       const value = group[++i];
-      if (!value) return { ok: false, error: `${arg} needs c, cpp, java, javascript, pascal, zig, or kotlin.` };
+      if (!value) return { ok: false, error: `${arg} needs c, cpp, objc, java, javascript, pascal, zig, or kotlin.` };
       plan.lang = value;
       continue;
     }
@@ -194,9 +195,23 @@ export function defaultCppCompiler(): string {
   return process.env.OFFSIDE_CXX || process.env.CXX || which("g++") || which("clang++") || which("c++") || "c++";
 }
 
+export function defaultObjcCompiler(): string {
+  return process.env.OFFSIDE_OBJC || which("clang") || "clang";
+}
+
 function implicitCppStd(ccFlags: string[]): string[] {
   if (ccFlags.some((flag) => flag === "-std" || flag.startsWith("-std="))) return [];
   return ["-std=c++20"];
+}
+
+function implicitObjcFlags(ccFlags: string[]): string[] {
+  const flags: string[] = [];
+  if (!ccFlags.includes("-fblocks")) flags.push("-fblocks");
+  if (process.platform !== "darwin") {
+    if (!ccFlags.some((flag) => flag.startsWith("-fobjc-runtime"))) flags.push("-fobjc-runtime=gcc");
+    if (!ccFlags.includes("-lobjc")) flags.push("-lobjc");
+  }
+  return flags;
 }
 
 function isTcc(compiler: string): boolean {
@@ -269,7 +284,8 @@ async function runC(
 ): Promise<number> {
   const dir = mkdtempSync(path.join(tmpdir(), "offside-"));
   const cpp = result.language === "cpp";
-  const hostName = hostFileName(cpp ? "cpp" : "c", sourcePath, result.code);
+  const objc = result.language === "objc";
+  const hostName = hostFileName(objc ? "objc" : cpp ? "cpp" : "c", sourcePath, result.code);
   const hostPath = path.join(dir, hostName);
   try {
     const rendered = renderHost(result, sourcePath, report);
@@ -277,14 +293,14 @@ async function runC(
     const remap = report
       ? (text: string) => remapDiagnostics(text, hostPath, sourcePath, rendered.lineMap)
       : (text: string) => text;
-    const std = cpp ? implicitCppStd(ccFlags) : implicitCStd(compiler, ccFlags);
+    const std = objc ? implicitObjcFlags(ccFlags) : cpp ? implicitCppStd(ccFlags) : implicitCStd(compiler, ccFlags);
     const include = ["-I", path.dirname(sourcePath)];
     const compileOnly = ccFlags.some((flag) => flag === "-c" || flag === "-E" || flag === "-S");
     const hasOut = ccFlags.includes("-o") || ccFlags.some((flag) => flag.startsWith("-o"));
     if (isTcc(compiler) && !compileOnly && !hasOut) {
       return await spawnMapped(compiler, [...std, ...include, ...ccFlags, "-run", hostPath, ...programArgs], remap);
     }
-    const binary = path.join(dir, path.basename(hostName, cpp ? ".cpp" : ".c"));
+    const binary = path.join(dir, path.basename(hostName, objc ? (hostName.endsWith(".mm") ? ".mm" : ".m") : cpp ? ".cpp" : ".c"));
     const produce = [...std, ...include, ...ccFlags, hostPath];
     if (!compileOnly && !hasOut) produce.push("-o", binary);
     const compiled = await spawnMapped(compiler, produce, remap);
@@ -525,6 +541,9 @@ export async function runPlan(plan: Plan): Promise<number> {
   }
   if (kind.lang === "cpp") {
     return runC(plan.cc ?? defaultCppCompiler(), sourcePath, result, plan.ccFlags, plan.programArgs, plan.keep, !kind.host);
+  }
+  if (kind.lang === "objc") {
+    return runC(plan.cc ?? defaultObjcCompiler(), sourcePath, result, plan.ccFlags, plan.programArgs, plan.keep, !kind.host);
   }
   if (kind.lang === "java") return runJava(sourcePath, result, plan.ccFlags, plan.programArgs, plan.keep, !kind.host);
   if (kind.lang === "pascal") {
