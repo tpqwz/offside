@@ -22,6 +22,7 @@ const PROBES: { lang: LangId; file: string }[] = [
   { lang: "javascript", file: "js.sjs" },
   { lang: "zig", file: "zig.szig" },
   { lang: "kotlin", file: "kotlin.skt" },
+  { lang: "rust", file: "rust.srs" },
 ];
 
 function significant(source: string, lang: LangId): string[] {
@@ -164,6 +165,24 @@ describe("language probes", () => {
     const compiled = spawnSync(kotlinc, ["-include-runtime", "-d", jar, file], { encoding: "utf8" });
     assert.equal(compiled.status, 0, compiled.stderr || compiled.stdout);
     const run = spawnSync("java", ["-jar", jar], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /ok/);
+  });
+
+  it("compiles the Rust probe", (t) => {
+    const rustc = process.env.OFFSIDE_RUSTC ?? "rustc";
+    if (spawnSync(rustc, ["--version"], { encoding: "utf8" }).status !== 0) {
+      t.skip("rustc is not installed");
+      return;
+    }
+    const { host } = roundTrip(readFileSync(new URL("rust.srs", ROOT), "utf8"), "rust");
+    const dir = mkdtempSync(join(tmpdir(), "probe-rust-"));
+    const file = join(dir, "probe.rs");
+    writeFileSync(file, host);
+    const bin = join(dir, "probe");
+    const compiled = spawnSync(rustc, [file, "-o", bin], { encoding: "utf8" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const run = spawnSync(bin, [], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /ok/);
   });

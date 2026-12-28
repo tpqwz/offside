@@ -158,6 +158,7 @@ bool lex_zig_token(Lexer *lx);
 bool lex_kotlin_string(Lexer *lx);
 bool lex_c_punct(Lexer *lx);
 bool lex_objc_token(Lexer *lx);
+bool lex_rust_token(Lexer *lx);
 bool lex_kotlin_punct(Lexer *lx);
 
 bool layout_base_opens(TokSpan code, bool label_colon);
@@ -200,5 +201,6 @@ BraceRole spaced_kotlin_brace(const HostView *view, int index);
 
 extern const Hooks CPP_HOOKS;
 extern const Hooks OBJC_HOOKS;
+extern const Hooks RUST_HOOKS;
 
 #endif

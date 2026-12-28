@@ -113,6 +113,15 @@ static const char *const OBJC_KEYWORDS[] = {
   "@selector", "@encode", "@defs", "@YES", "@NO", "@true", "@false", "@import",
 };
 
+static const char *const RUST_KEYWORDS[] = {
+  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+  "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+  "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+  "trait", "true", "type", "unsafe", "use", "where", "while",
+  "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof",
+  "unsized", "virtual", "yield", "try", "union",
+};
+
 static const char *const CPP_SEMI[] = { "class", "struct", "union", "enum" };
 static const char *const C_SEMI[] = { "struct", "union", "enum" };
 static const char *const ZIG_SEMI[] = { "struct", "union", "enum", "opaque", "error" };
@@ -167,10 +176,11 @@ static const Profile PROFILES[] = {
   { LANG_KOTLIN, KOTLIN_KEYWORDS, sizeof KOTLIN_KEYWORDS / sizeof KOTLIN_KEYWORDS[0], NULL, 0, false, false, false, &KOTLIN_HOOKS },
   { LANG_CPP, CPP_KEYWORDS, sizeof CPP_KEYWORDS / sizeof CPP_KEYWORDS[0], CPP_SEMI, 4, true, false, false, &CPP_HOOKS },
   { LANG_OBJC, OBJC_KEYWORDS, sizeof OBJC_KEYWORDS / sizeof OBJC_KEYWORDS[0], C_SEMI, 3, true, false, false, &OBJC_HOOKS },
+  { LANG_RUST, RUST_KEYWORDS, sizeof RUST_KEYWORDS / sizeof RUST_KEYWORDS[0], NULL, 0, false, false, false, &RUST_HOOKS },
 };
 
 const Profile *profile_get(LangId lang) {
-  if (lang > LANG_OBJC) {
+  if (lang > LANG_RUST) {
     return &PROFILES[0];
   }
   return &PROFILES[lang];
@@ -237,6 +247,10 @@ bool lang_parse(const char *text, LangId *out) {
   }
   if (strcmp(text, "objc") == 0) {
     *out = LANG_OBJC;
+    return true;
+  }
+  if (strcmp(text, "rust") == 0) {
+    *out = LANG_RUST;
     return true;
   }
   return false;

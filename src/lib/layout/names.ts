@@ -10,6 +10,7 @@ const SPACED_EXT: Record<string, LangId> = {
   ".skt": "kotlin",
   ".scpp": "cpp",
   ".sm": "objc",
+  ".srs": "rust",
 };
 
 /** Host extensions. A header stays a header: engine.h pairs with engine.h.sc. */
@@ -35,6 +36,7 @@ const HOST_EXT: Record<string, LangId> = {
   ".hxx": "cpp",
   ".m": "objc",
   ".mm": "objc",
+  ".rs": "rust",
 };
 
 const HOST_SUFFIX: Record<LangId, string> = {
@@ -46,6 +48,7 @@ const HOST_SUFFIX: Record<LangId, string> = {
   kotlin: ".kt",
   cpp: ".cpp",
   objc: ".m",
+  rust: ".rs",
 };
 
 const SPACED_SUFFIX: Record<LangId, string> = {
@@ -57,6 +60,7 @@ const SPACED_SUFFIX: Record<LangId, string> = {
   kotlin: ".skt",
   cpp: ".scpp",
   objc: ".sm",
+  rust: ".srs",
 };
 
 const CPP_HEADERS = new Set([".hpp", ".hh", ".hxx"]);

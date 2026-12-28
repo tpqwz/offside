@@ -93,6 +93,7 @@ const SPACED_EXT: Record<string, LangId> = {
   ".skt": "kotlin",
   ".scpp": "cpp",
   ".sm": "objc",
+  ".srs": "rust",
 };
 
 const HOST_EXT: Record<string, LangId> = {
@@ -117,9 +118,10 @@ const HOST_EXT: Record<string, LangId> = {
   ".hxx": "cpp",
   ".m": "objc",
   ".mm": "objc",
+  ".rs": "rust",
 };
 
-const LANG_IDS = new Set<LangId>(["c", "java", "javascript", "pascal", "zig", "kotlin", "cpp", "objc"]);
+const LANG_IDS = new Set<LangId>(["c", "java", "javascript", "pascal", "zig", "kotlin", "cpp", "objc", "rust"]);
 
 export interface SourceKind {
   lang: LangId;
@@ -134,13 +136,13 @@ export function classifyFile(file: string, override?: string): SourceKind {
   let lang: LangId;
   if (override) {
     if (!LANG_IDS.has(override as LangId)) {
-      throw new Error(`Unknown language ${override}. Use c, cpp, objc, java, javascript, pascal, zig, or kotlin.`);
+      throw new Error(`Unknown language ${override}. Use c, cpp, objc, rust, java, javascript, pascal, zig, or kotlin.`);
     }
     lang = override as LangId;
   } else if (spaced) lang = spaced;
   else if (host) lang = host;
   else {
-    throw new Error(`Cannot tell the language of ${file}. Use .c/.sc, .cpp/.scpp, .m/.mm/.sm, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang.`);
+    throw new Error(`Cannot tell the language of ${file}. Use .c/.sc, .cpp/.scpp, .m/.mm/.sm, .rs/.srs, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang.`);
   }
   return { lang, host: Boolean(host) && !spaced };
 }
@@ -158,6 +160,7 @@ export function hostFileName(lang: LangId, sourcePath: string, code: string): st
   if (lang === "zig") return `${stem}.zig`;
   if (lang === "kotlin") return `${stem}.kt`;
   if (lang === "cpp") return `${stem}.cpp`;
+  if (lang === "rust") return `${stem}.rs`;
   if (lang === "objc") {
     const lower = sourcePath.toLowerCase();
     if (lower.endsWith(".mm") || lower.endsWith(".mm.sm")) return `${stem.replace(/\.mm$/i, "")}.mm`;

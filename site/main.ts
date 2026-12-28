@@ -306,7 +306,7 @@ sourceEl.addEventListener("input", () => {
 async function takeFile(file: File): Promise<void> {
   const named = classifyName(file.name);
   if (!named) {
-    banner = `Cannot tell the language of ${baseName(file.name)}. Use .c/.h/.sc, .cpp/.hpp/.scpp, .m/.mm/.sm, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, or .kt/.skt.`;
+    banner = `Cannot tell the language of ${baseName(file.name)}. Use .c/.h/.sc, .cpp/.hpp/.scpp, .m/.mm/.sm, .rs/.srs, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, or .kt/.skt.`;
     render();
     return;
   }

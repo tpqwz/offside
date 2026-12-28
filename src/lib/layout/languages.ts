@@ -2,6 +2,7 @@ import type { Hooks } from "./hooks.ts";
 import { C_HOOKS } from "./langs/c.ts";
 import { CPP_HOOKS } from "./langs/cpp.ts";
 import { OBJC_HOOKS } from "./langs/objc.ts";
+import { RUST_HOOKS } from "./langs/rust.ts";
 import { JAVA_HOOKS } from "./langs/java.ts";
 import { JAVASCRIPT_HOOKS } from "./langs/javascript.ts";
 import { KOTLIN_HOOKS } from "./langs/kotlin.ts";
@@ -406,6 +407,63 @@ int main(void):
     return n == 3 ? 0 : 1
 `;
 
+const RUST_KEYWORDS = [
+  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+  "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+  "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+  "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn",
+  "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof",
+  "unsized", "virtual", "yield", "try", "union",
+];
+
+const RUST_PROGRAM = `#[derive(Debug)]
+struct Point:
+    x: i32,
+    y: i32,
+
+impl Point:
+    fn sum(&self) -> i32:
+        self.x + self.y
+
+fn longest<'a>(a: &'a str, b: &'a str) -> &'a str:
+    if a.len() >= b.len():
+        a
+    else:
+        b
+
+fn main():
+    let p = Point { x: 1, y: 2 }
+    let label = match p.sum():
+        0 => "zero",
+        1..=5 => "small",
+        _ =>:
+            println!("big")
+            "large"
+    println!("{} {}", label, longest("a", "bc"))
+`;
+
+const RUST_EDGES = `macro_rules! greet {
+    ($name:expr) => {
+        println!("hi {}", $name);
+    };
+}
+
+fn apply(n: i32) -> i32:
+    let xs = vec![1, 2, 3]
+    let ys: Vec<i32> = xs.iter().map(|x| { x + 1 }).collect()
+    let c = 'a'
+    let raw = r#"a { brace }"#
+    let _ = (c, raw)
+    if n > 0:
+        ys.len() as i32
+    else:
+        n
+
+fn main():
+    greet!("ada")
+    println!("{}", apply(1))
+`;
+
 const OBJC_EDGES = `#include <stdio.h>
 
 @protocol Drawable:
@@ -602,6 +660,24 @@ export const PROFILES: Record<LangId, Profile> = {
     ],
     OBJC_HOOKS,
   ),
+  rust: profile(
+    "rust",
+    "Rust",
+    "out.rs",
+    RUST_KEYWORDS,
+    { preprocessor: false, templates: false, regex: false, semiClose: [] },
+    {
+      cue: "A trailing colon opens a block. fn, impl, struct, if, else, and match use it. Match arms that are blocks use =>:",
+      terminator: "Semicolon on a finished statement. A tail expression keeps no semicolon. Struct fields and match arms take commas",
+      semiClose: "Blocks close with }. A value if or match closes with };",
+      transparent: "No preprocessor. Lifetimes stay 'a. vec![...] and macro_rules! bodies stay untouched. Closures passed as arguments stay braced",
+    },
+    [
+      { id: "program", label: "Program", source: RUST_PROGRAM },
+      { id: "edges", label: "Edges", source: RUST_EDGES },
+    ],
+    RUST_HOOKS,
+  ),
 };
 
-export const LANGS: LangId[] = ["c", "cpp", "objc", "java", "javascript", "pascal", "zig", "kotlin"];
+export const LANGS: LangId[] = ["c", "cpp", "objc", "java", "javascript", "pascal", "zig", "kotlin", "rust"];

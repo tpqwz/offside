@@ -36,8 +36,8 @@ static const char HELP[] =
   "offside emit <file> [--plain] [--spaced] [--map <file>]\n"
   "offside space <file>\n"
   "\n"
-  "  .sc .scpp .sm .sjava .sjs .spas .szig .skt    spaced source\n"
-  "  .c .h .cpp .hpp .m .mm .java .js .zig .kt    host C, C++, Objective-C, Java, JavaScript, Zig, Kotlin\n"
+  "  .sc .scpp .sm .srs .sjava .sjs .spas .szig .skt    spaced source\n"
+  "  .c .h .cpp .hpp .m .mm .rs .java .js .zig .kt    host C, C++, Objective-C, Rust, Java, JavaScript, Zig, Kotlin\n"
   "  .pas .pp .lpr .dpr .inc    host Pascal\n"
   "\n"
   "  offside run hello.sc -- -O2\n"
@@ -47,7 +47,7 @@ static const char HELP[] =
   "  offside run demo.szig\n"
   "  offside run demo.skt\n"
   "\n"
-  "  --lang c|cpp|objc|java|javascript|pascal|zig|kotlin   ignore the extension\n"
+  "  --lang c|cpp|objc|rust|java|javascript|pascal|zig|kotlin   ignore the extension\n"
   "  --spaced                   host extension, spaced dialect (emit and run)\n"
   "  --map <file>               write \"host-line spaced-line\" pairs (emit)\n"
   "  --cc <compiler>            C compiler, else tcc or cc\n"
@@ -63,6 +63,7 @@ static const char HELP[] =
   "  C: tcc defaults to -std=c99. gcc and clang default to -std=gnu2x.\n"
   "  C++: g++ or clang++ with -std=c++20. OFFSIDE_CXX, CXX, or --cc picks the compiler.\n"
   "  Objective-C: clang. OFFSIDE_OBJC or --cc picks the compiler. .mm keeps the Objective-C++ host form.\n"
+  "  Rust: rustc. OFFSIDE_RUSTC or --cc picks the compiler.\n"
   "  Pascal: Free Pascal (ppcx64). FPC or OFFSIDE_FPC picks the compiler.\n"
   "  Zig: zig run. OFFSIDE_ZIG or --cc picks the compiler.\n"
   "  Kotlin: kotlinc, then java -jar. OFFSIDE_KOTLIN or --cc picks kotlinc.\n"
@@ -1100,6 +1101,56 @@ static int run_zig(Arena *arena, const char *compiler, const char *source_path, 
   return code;
 }
 
+static int run_rust(Arena *arena, const char *compiler, const char *source_path, const Result *result, const ArgList *cc_flags,
+                    const ArgList *program_args, bool keep, bool report) {
+  char *dir = make_temp();
+  char *host_path;
+  char *bin;
+  HostFile rendered;
+  ArgList args;
+  int code;
+  size_t i;
+  bool stop;
+  if (dir == NULL) {
+    return 1;
+  }
+  host_path = arena_printf(arena, "%s%c%s", dir, DIR_SEP, host_file_name(arena, LANG_RUST, source_path, result->code));
+  bin = arena_printf(arena, "%s%coffside-out", dir, DIR_SEP);
+  render_host(arena, result, source_path, false, &rendered);
+  if (write_text(host_path, rendered.code) != 0) {
+    free(dir);
+    return 1;
+  }
+  stop = flag_is(cc_flags, "-c");
+  memset(&args, 0, sizeof args);
+  args_push(&args, host_path);
+  args_push(&args, "-o");
+  args_push(&args, bin);
+  for (i = 0; i < cc_flags->len; i++) {
+    if (strcmp(cc_flags->items[i], "-c") != 0) {
+      args_push(&args, cc_flags->items[i]);
+    }
+  }
+  code = run_tool(compiler, &args, NULL, arena, host_path, source_path, &rendered, report);
+  args_free(&args);
+  if (code == 0 && !stop) {
+    ArgList run_args;
+    memset(&run_args, 0, sizeof run_args);
+    for (i = 0; i < program_args->len; i++) {
+      args_push(&run_args, program_args->items[i]);
+    }
+    code = run_tool(bin, &run_args, NULL, arena, host_path, source_path, &rendered, report);
+    args_free(&run_args);
+  }
+  if (keep) {
+    fprintf(stderr, "kept %s\n", host_path);
+  } else {
+    rm_tree(dir);
+  }
+  free(dir);
+  return code;
+}
+
 static int run_kotlin(Arena *arena, const char *compiler, const char *source_path, const Result *result, const ArgList *cc_flags,
                       const ArgList *program_args, bool keep, bool report) {
   char *dir = make_temp();
@@ -1208,7 +1259,7 @@ static int parse_plan(int argc, char **argv, Plan *plan, const char **error) {
       }
       if (strcmp(argv[i], "--lang") == 0 || strcmp(argv[i], "-l") == 0) {
         if (i + 1 >= argc) {
-          *error = "--lang needs c, cpp, objc, java, javascript, pascal, zig, or kotlin.";
+          *error = "--lang needs c, cpp, objc, rust, java, javascript, pascal, zig, or kotlin.";
           return 2;
         }
         plan->lang = argv[++i];
@@ -1290,6 +1341,9 @@ static const char *lang_name(LangId lang) {
   }
   if (lang == LANG_OBJC) {
     return "objc";
+  }
+  if (lang == LANG_RUST) {
+    return "rust";
   }
   return "c";
 }
@@ -1390,6 +1444,10 @@ static int execute(Plan *plan) {
     const char *kotlinc = plan->cc != NULL ? plan->cc : getenv("OFFSIDE_KOTLIN");
     code = run_kotlin(scratch, kotlinc != NULL && kotlinc[0] != '\0' ? kotlinc : "kotlinc", plan->file, &laid,
                       &plan->cc_flags, &plan->program_args, plan->keep, !kind.host);
+  } else if (kind.lang == LANG_RUST) {
+    const char *rustc = plan->cc != NULL ? plan->cc : getenv("OFFSIDE_RUSTC");
+    code = run_rust(scratch, rustc != NULL && rustc[0] != '\0' ? rustc : "rustc", plan->file, &laid,
+                    &plan->cc_flags, &plan->program_args, plan->keep, !kind.host);
   } else {
     code = run_javascript(scratch, plan->file, &laid, &plan->cc_flags, &plan->program_args, plan->keep, !kind.host);
   }

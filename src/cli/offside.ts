@@ -17,8 +17,8 @@ offside run <file> [program args] [-- <compiler args>] [-- <program args>]
 offside emit <file> [--plain] [--spaced] [--map <file>]
 offside space <file>
 
-  .sc .scpp .sm .sjava .sjs .spas .szig .skt    spaced source
-  .c .h .cpp .hpp .m .mm .java .js .zig .kt    host C, C++, Objective-C, Java, JavaScript, Zig, Kotlin
+  .sc .scpp .sm .srs .sjava .sjs .spas .szig .skt    spaced source
+  .c .h .cpp .hpp .m .mm .rs .java .js .zig .kt    host C, C++, Objective-C, Rust, Java, JavaScript, Zig, Kotlin
   .pas .pp .lpr .dpr .inc    host Pascal
 
   offside run hello.sc -- -O2
@@ -28,7 +28,7 @@ offside space <file>
   offside run demo.szig
   offside run demo.skt
 
-  --lang c|cpp|objc|java|javascript|pascal|zig|kotlin   ignore the extension
+  --lang c|cpp|objc|rust|java|javascript|pascal|zig|kotlin   ignore the extension
   --spaced                   host extension, spaced dialect (emit and run)
   --map <file>               write "host-line spaced-line" pairs (emit)
   --cc <compiler>            C compiler, else tcc or cc
@@ -44,6 +44,7 @@ offside space <file>
   C: tcc defaults to -std=c99. gcc and clang default to -std=gnu2x.
   C++: g++ or clang++ with -std=c++20. OFFSIDE_CXX, CXX, or --cc picks the compiler.
   Objective-C: clang. OFFSIDE_OBJC or --cc picks the compiler. .mm keeps the Objective-C++ host form.
+  Rust: rustc. OFFSIDE_RUSTC or --cc picks the compiler.
   Pascal: Free Pascal (ppcx64). FPC or OFFSIDE_FPC picks the compiler.
   Zig: zig run. OFFSIDE_ZIG or --cc picks the compiler.
   Kotlin: kotlinc, then java -jar. OFFSIDE_KOTLIN or --cc picks kotlinc.
@@ -111,7 +112,7 @@ export function parseArgs(args: string[]): { ok: true; plan: Plan } | { ok: fals
     }
     if (arg === "--lang" || arg === "-l") {
       const value = group[++i];
-      if (!value) return { ok: false, error: `${arg} needs c, cpp, objc, java, javascript, pascal, zig, or kotlin.` };
+      if (!value) return { ok: false, error: `${arg} needs c, cpp, objc, rust, java, javascript, pascal, zig, or kotlin.` };
       plan.lang = value;
       continue;
     }
@@ -433,6 +434,34 @@ async function runZig(
   }
 }
 
+async function runRust(
+  compiler: string,
+  sourcePath: string,
+  result: LayoutResult,
+  ccFlags: string[],
+  programArgs: string[],
+  keep: boolean,
+  report: boolean,
+): Promise<number> {
+  const dir = mkdtempSync(path.join(tmpdir(), "offside-"));
+  const hostPath = path.join(dir, hostFileName("rust", sourcePath, result.code));
+  const bin = path.join(dir, "offside-out");
+  try {
+    const rendered = renderHost(result, sourcePath, false);
+    writeFileSync(hostPath, rendered.code);
+    const remap = report
+      ? (text: string) => remapDiagnostics(text, hostPath, sourcePath, rendered.lineMap)
+      : (text: string) => text;
+    const stop = ccFlags.includes("-c");
+    const compiled = await spawnMapped(compiler, [hostPath, "-o", bin, ...ccFlags.filter((flag) => flag !== "-c")], remap);
+    if (compiled !== 0 || stop) return compiled;
+    return await spawnMapped(bin, programArgs, remap, dir);
+  } finally {
+    if (keep) process.stderr.write(`kept ${hostPath}\n`);
+    else rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function runKotlin(
   compiler: string,
   sourcePath: string,
@@ -555,6 +584,9 @@ export async function runPlan(plan: Plan): Promise<number> {
   if (kind.lang === "kotlin") {
     const kotlinc = plan.cc ?? process.env.OFFSIDE_KOTLIN ?? "kotlinc";
     return runKotlin(kotlinc, sourcePath, result, plan.ccFlags, plan.programArgs, plan.keep, !kind.host);
+  }
+  if (kind.lang === "rust") {
+    return runRust(plan.cc ?? process.env.OFFSIDE_RUSTC ?? "rustc", sourcePath, result, plan.ccFlags, plan.programArgs, plan.keep, !kind.host);
   }
   return runJavaScript(sourcePath, result, plan.ccFlags, plan.programArgs, plan.keep, !kind.host);
 }
