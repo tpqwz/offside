@@ -82,6 +82,8 @@ typedef struct LayoutHooks {
   bool (*comma_to_semi)(const LineView *line);
   bool whole_header;
   void (*frame)(TokSpan code, FrameShape *shape, bool has_top, FrameKind top, bool inherited);
+  bool (*end_frame)(TokSpan code);
+  bool (*breaks)(TokSpan code, TokSpan ahead, TokSpan statement);
 } LayoutHooks;
 
 typedef struct HostView {
@@ -120,6 +122,8 @@ typedef struct SpacedHooks {
   bool bare_body;
   bool keep_empty;
   const char *open_mark;
+  const char *(*stmt_kind)(const char *text, size_t n);
+  bool (*end_frame)(TokSpan code, int index);
 } SpacedHooks;
 
 typedef struct Hooks {
@@ -153,6 +157,7 @@ bool lex_pascal_token(Lexer *lx);
 bool lex_zig_token(Lexer *lx);
 bool lex_kotlin_string(Lexer *lx);
 bool lex_c_punct(Lexer *lx);
+bool lex_objc_token(Lexer *lx);
 bool lex_kotlin_punct(Lexer *lx);
 
 bool layout_base_opens(TokSpan code, bool label_colon);
@@ -194,5 +199,6 @@ bool spaced_kotlin_list_break(const HostView *view, int index);
 BraceRole spaced_kotlin_brace(const HostView *view, int index);
 
 extern const Hooks CPP_HOOKS;
+extern const Hooks OBJC_HOOKS;
 
 #endif

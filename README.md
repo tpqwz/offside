@@ -19,14 +19,16 @@ Pascal, with Free Pascal 3.2.2:
 
 C, with gcc `-std=gnu2x`:
 
-- The SQLite amalgamation 3.54.1 round-trips with 0 errors and 0 warnings. The C target is ISO C89 through C23, plus the GNU dialect that gcc and clang share. MSVC, embedded compilers, and Objective-C are not targets. C++ is its own language, described below.
+- The SQLite amalgamation 3.54.1 round-trips with 0 errors and 0 warnings. The C target is ISO C89 through C23, plus the GNU dialect that gcc and clang share. MSVC and embedded compilers are not targets. C++ and Objective-C are their own languages, described below.
 - Lua 5.4.7, all 34 C translation units. Each file round-trips and compiles with gcc `-std=gnu2x -Wall -Wextra -Werror`. A comment on a closing brace, including `/* FALLTHROUGH */`, stays outside that brace so gcc still sees the fall-through.
 
-`examples/probe` holds one program for each of the seven languages. Each round-trips. C, C++, Java, JavaScript, Zig, Kotlin, and Pascal compile with the host compiler and print `ok`. Those probes are not a corpus.
+`examples/probe` holds one program for each of the eight languages. Each round-trips. C, C++, Objective-C, Java, JavaScript, Zig, Kotlin, and Pascal compile with the host compiler and print `ok`. Those probes are not a corpus.
 
 Java, JavaScript, Zig, and Kotlin use the same layout engine. They are not the proof. Zig is `.zig` and `.szig`. Kotlin is `.kt` and `.skt`. A trailing colon opens a block. For Zig, container fields and switch prongs take commas, and `blk:` stays a label. For Kotlin, semicolons are inserted, `?:` stays elvis, string templates stay inside the string, and a lambda stays in braces. `offside run` calls `zig run` or `kotlinc` when that compiler is on the path. That call is not a corpus.
 
 C++ is `.cpp` (or `.cc`, `.cxx`) and `.scpp`. A header `.hpp`, `.hh`, or `.hxx` pairs with a spaced name such as `foo.hpp.scpp`. `template<...>` lines stay open for the declaration under them. Signatures may end in `const`, `noexcept`, `override`, or `-> T`. `public:`, `private:`, and `protected:` stay labels. `class`, `struct`, `union`, `enum`, and lambdas close with `};`, and `namespace` and `extern "C"` close with `}`. Raw strings and digit separators stay intact. `offside run` calls `g++` or `clang++` with `-std=c++20`. `OFFSIDE_CXX`, `CXX`, or `--cc` picks the compiler.
+
+Objective-C is `.m` (or `.mm`) and `.sm`. A `.mm` file pairs with `foo.mm.sm`. `@interface`, `@implementation`, and `@protocol` close with `@end`. Method headers start with `-` or `+`. Colons inside `[message sends]` stay inside the brackets. `@"…"`, `@[…]`, `@{…}`, and `@(…)` stay whole. A block whose `]` follows the closing brace stays braced. Instance-variable lists stay braced. C++-only syntax in a `.mm` file stays in host form. `offside run` calls `clang`. `OFFSIDE_OBJC` or `--cc` picks the compiler.
 
 Each language keeps its own rules in profile hooks. The TypeScript hooks are in `src/lib/layout/langs/`, and the native hooks are declared in `c/src/hooks.h`.
 
@@ -78,9 +80,10 @@ offside emit demo.pas --spaced --map demo.map
 
 | Extension | Source |
 | --- | --- |
-| `.sc` `.scpp` `.sjava` `.sjs` `.spas` `.szig` `.skt` | spaced |
+| `.sc` `.scpp` `.sm` `.sjava` `.sjs` `.spas` `.szig` `.skt` | spaced |
 | `.c` `.h` | host C |
 | `.cpp` `.cc` `.cxx` `.hpp` `.hh` `.hxx` | host C++ |
+| `.m` `.mm` | host Objective-C |
 | `.pas` `.pp` `.lpr` `.dpr` `.inc` | host Pascal |
 | `.java` `.js` `.zig` `.kt` | host Java, JavaScript, Zig, Kotlin |
 
@@ -107,13 +110,13 @@ Host C that cannot be written that way stays braced. A trailing comma in a C ini
 node --experimental-strip-types --test src/lib/layout/*.test.ts src/cli/offside.test.ts
 ```
 
-The Pascal tests compile with FPC. The C tests compile with the C compiler on `PATH`. The C++ tests compile with `g++`. `OFFSIDE_BIN` points the native parity tests at a built `offside`.
+The Pascal tests compile with FPC. The C tests compile with the C compiler on `PATH`. The C++ tests compile with `g++`. The Objective-C tests compile with `clang`. `OFFSIDE_BIN` points the native parity tests at a built `offside`.
 
 `scripts/pascal-corpus.ts` walks a Lazarus tree and checks that a second trip through the dialect does not move tokens (other than `begin`/`end`) or compiler directives.
 
 ## Editors
 
-Highlighting grammars for the seven spaced dialects are in [editors/tree-sitter](editors/tree-sitter). They are for Neovim, Helix, Zed, Emacs, and VS Code. They are not the compiler.
+Highlighting grammars for the spaced dialects are in [editors/tree-sitter](editors/tree-sitter). They are for Neovim, Helix, Zed, Emacs, and VS Code. They are not the compiler.
 
 ## License
 

@@ -12,7 +12,7 @@ ifneq ($(findstring mingw,$(CC)),)
 LDFLAGS += -static
 endif
 
-SRC := src/rt.c src/engine.c src/lang.c src/cpp.c src/lex.c src/host.c src/layout.c src/pascal.c src/spaced.c src/main.c
+SRC := src/rt.c src/engine.c src/lang.c src/cpp.c src/objc.c src/lex.c src/host.c src/layout.c src/pascal.c src/spaced.c src/main.c
 BUILD := build
 OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 

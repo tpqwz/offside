@@ -81,13 +81,17 @@ class Converter implements HostView {
     return `\u0000${this.kept.length - 1}\u0000`;
   }
 
-  parseSeq(i: number, stopBrace: boolean): { nodes: Node[]; next: number } {
+  kindOf(text: string): string {
+    return this.hooks.stmtKind?.(text) ?? text;
+  }
+
+  parseSeq(i: number, stopBrace: boolean, stopEnd = false): { nodes: Node[]; next: number } {
     const nodes: Node[] = [];
     while (i < this.code.length) {
       const tok = this.code[i];
       if (!tok) break;
       const span = this.spanCovering(tok.start);
-      if (span && !(stopBrace && tok.text === "}" && tok.start >= span.end)) {
+      if (span && !(stopBrace && tok.text === "}" && tok.start >= span.end) && !(stopEnd && tok.text === "@end" && tok.start >= span.end)) {
         if (this.mark < span.start) nodes.push(...this.pullTrivia(span.start));
         const chunk = this.source.slice(Math.max(span.start, this.mark), span.end).replace(/[ \t]+$/gm, "");
         if (chunk.trim()) nodes.push({ type: "text", text: chunk });
@@ -96,6 +100,10 @@ class Converter implements HostView {
         continue;
       }
       if (stopBrace && tok.text === "}") {
+        nodes.push(...this.pullTrivia(tok.start));
+        break;
+      }
+      if (stopEnd && tok.text === "@end") {
         nodes.push(...this.pullTrivia(tok.start));
         break;
       }
@@ -120,11 +128,13 @@ class Converter implements HostView {
     if (this.isCase(i)) return this.parseCase(i);
     if (this.hooks.label(this.code, i)) return this.parseLabel(i);
     if (this.hooks.general?.(this.code, i)) return this.parseGeneral(i);
-    if (CONTROL.has(tok.text)) return this.parseControl(i);
-    if (tok.text === "do") return this.parseDo(i);
-    if (tok.text === "try") return this.parseTry(i);
-    if (tok.text === "else") return this.parseElse(i);
-    if (tok.text === "finally") return this.parseFinally(i);
+    if (this.hooks.endFrame?.(this.code, i)) return this.parseEndFrame(i);
+    const kind = this.kindOf(tok.text);
+    if (CONTROL.has(kind) || CONTROL.has(tok.text)) return this.parseControl(i);
+    if (kind === "do" || tok.text === "do") return this.parseDo(i);
+    if (kind === "try" || tok.text === "try") return this.parseTry(i);
+    if (kind === "else" || tok.text === "else") return this.parseElse(i);
+    if (kind === "finally" || tok.text === "finally") return this.parseFinally(i);
     if (tok.text === ";") {
       const prev = this.code[i - 1];
       if (this.hooks.keepEmpty || (prev && this.hasDirectiveBetween(prev.end, tok.start))) {
@@ -336,11 +346,11 @@ class Converter implements HostView {
 
   parseTry(i: number): Parsed {
     const body = this.parseBody(i + 1);
-    const nodes: Node[] = [this.headed("try", "inline", body)];
+    const nodes: Node[] = [this.headed(this.code[i]!.text, "inline", body)];
     let next = body.next;
     let end = body.end;
-    while (this.code[next]?.text === "catch" || this.code[next]?.text === "finally") {
-      if (this.code[next]?.text === "finally") {
+    while (this.kindOf(this.code[next]?.text ?? "") === "catch" || this.code[next]?.text === "catch" || this.kindOf(this.code[next]?.text ?? "") === "finally" || this.code[next]?.text === "finally") {
+      if (this.kindOf(this.code[next]?.text ?? "") === "finally" || this.code[next]?.text === "finally") {
         const rest = this.parseFinally(next);
         nodes.push(...flatten(rest.node));
         next = rest.next;
@@ -357,7 +367,79 @@ class Converter implements HostView {
 
   parseFinally(i: number): Parsed {
     const body = this.parseBody(i + 1);
-    return { node: this.headed("finally", "inline", body), next: body.next, end: body.end };
+    return { node: this.headed(this.code[i]!.text, "inline", body), next: body.next, end: body.end };
+  }
+
+  parseEndFrame(i: number): Parsed {
+    const startTok = this.code[i]!;
+    let end = -1;
+    let nest = 0;
+    for (let k = i; k < this.code.length; k++) {
+      const text = this.code[k]?.text ?? "";
+      if (this.hooks.endFrame?.(this.code, k)) nest++;
+      else if (text === "@end") {
+        nest--;
+        if (nest === 0) {
+          end = k;
+          break;
+        }
+      }
+    }
+    if (end < 0) {
+      this.notes.push({ line: startTok.line, message: "Unclosed @end frame." });
+      return this.parseGeneral(i);
+    }
+    let depth = 0;
+    let sawBody = false;
+    for (let k = i + 1; k < end; k++) {
+      const text = this.code[k]?.text ?? "";
+      if (text === "(" || text === "[" || text === "{") depth++;
+      else if ((text === ")" || text === "]" || text === "}") && depth > 0) depth--;
+      else if (depth === 0 && (text === "-" || text === "+" || text === "@property" || text === "@required" || text === "@optional" || text === "@public" || text === "@private" || text === "@protected" || text === "@package")) {
+        sawBody = true;
+        break;
+      } else if (depth === 0 && text === ";") {
+        const textOut = this.source.slice(startTok.start, this.code[k]!.end).replace(/[ \t]+$/gm, "");
+        return { node: { type: "text", text: textOut }, next: k + 1, end: this.offsetAfter(k + 1) };
+      }
+    }
+    let headerTo = i + 1;
+    const startLine = startTok.line;
+    let paren = 0;
+    let bracket = 0;
+    while (headerTo < end) {
+      const tok = this.code[headerTo];
+      if (!tok) break;
+      if (tok.text === "(") paren++;
+      else if (tok.text === ")" && paren > 0) paren--;
+      else if (tok.text === "[") bracket++;
+      else if (tok.text === "]" && bracket > 0) bracket--;
+      if (tok.text === "{" || tok.text === "-" || tok.text === "+" || tok.text === "@end" || tok.text === "@property") break;
+      const same = tok.line === startLine || paren > 0 || bracket > 0;
+      if (!same && tok.text !== ":" && tok.text !== "<") break;
+      headerTo++;
+    }
+    if (!sawBody && this.code[headerTo]?.text === ";") {
+      const textOut = this.source.slice(startTok.start, this.code[headerTo]!.end).replace(/[ \t]+$/gm, "");
+      return { node: { type: "text", text: textOut }, next: headerTo + 1, end: this.offsetAfter(headerTo + 1) };
+    }
+    const headerEnd = this.code[headerTo - 1]?.end ?? startTok.end;
+    const header = this.source.slice(startTok.start, headerEnd).replace(/[ \t]+$/gm, "").trim();
+    this.mark = Math.max(this.mark, this.code[headerTo - 1]?.end ?? startTok.end);
+    const lead = headerTo < end ? this.pullTrivia(this.code[headerTo]!.start) : [];
+    const inner = this.parseSeq(headerTo, false, true);
+    const close = this.code[inner.next];
+    let next = inner.next;
+    if (close?.text === "@end") {
+      this.mark = Math.max(this.mark, close.end);
+      next = inner.next + 1;
+    }
+    const body = [...lead, ...inner.nodes];
+    if (this.hooks.keepEmpty && body.every((node) => node.type === "comment")) {
+      const textOut = this.source.slice(startTok.start, close?.end ?? startTok.end).replace(/[ \t]+$/gm, "");
+      return { node: { type: "text", text: textOut }, next, end: this.offsetAfter(next) };
+    }
+    return { node: this.headed(header, "inline", { nodes: body, lead: [] }), next, end: this.offsetAfter(next) };
   }
 
   parseBody(i: number): { nodes: Node[]; lead: Node[]; next: number; end: number } {
@@ -428,7 +510,7 @@ class Converter implements HostView {
         j > i &&
         paren === 0 &&
         bracket === 0 &&
-        (CONTROL.has(tok.text) || tok.text === "else" || tok.text === "do" || tok.text === "try" || tok.text === "finally") &&
+        (CONTROL.has(this.kindOf(tok.text)) || CONTROL.has(tok.text) || tok.text === "else" || tok.text === "do" || tok.text === "try" || tok.text === "finally" || this.kindOf(tok.text) === "try" || this.kindOf(tok.text) === "finally") &&
         !this.hooks.controlJoins?.(this, j, i)
       ) {
         break;

@@ -15,6 +15,7 @@ const ROOT = new URL("../../../examples/probe/", import.meta.url);
 const PROBES: { lang: LangId; file: string }[] = [
   { lang: "c", file: "c.sc" },
   { lang: "cpp", file: "cpp.scpp" },
+  { lang: "objc", file: "objc.sm" },
   { lang: "pascal", file: "pascal.spas" },
   { lang: "pascal", file: "boxes.spas" },
   { lang: "java", file: "java.sjava" },
@@ -72,6 +73,41 @@ describe("language probes", () => {
     const compiled = spawnSync(cxx, ["-std=c++20", "-Wall", "-Wextra", "-Werror", file, "-o", bin], { encoding: "utf8" });
     assert.equal(compiled.status, 0, compiled.stderr);
     const run = spawnSync(bin, [], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /ok/);
+  });
+
+  it("compiles the Objective-C probe", (t) => {
+    const clang = process.env.OFFSIDE_OBJC ?? "clang";
+    if (spawnSync(clang, ["--version"], { encoding: "utf8" }).status !== 0) {
+      t.skip("clang is not installed");
+      return;
+    }
+    const { host } = roundTrip(readFileSync(new URL("objc.sm", ROOT), "utf8"), "objc");
+    const dir = mkdtempSync(join(tmpdir(), "probe-objc-"));
+    const file = join(dir, "probe.m");
+    writeFileSync(file, host);
+    const inc = "/usr/lib/gcc/x86_64-linux-gnu/13/include";
+    const syntaxArgs = ["-fsyntax-only", "-fblocks", "-fobjc-runtime=gcc", "-x", "objective-c", file];
+    if (existsSync(inc)) syntaxArgs.splice(4, 0, "-I", inc);
+    const syntax = spawnSync(clang, syntaxArgs, { encoding: "utf8" });
+    if (syntax.status !== 0 && /Objective-C/.test(syntax.stderr)) {
+      t.skip("clang cannot compile Objective-C");
+      return;
+    }
+    const lib = "/usr/lib/gcc/x86_64-linux-gnu/13";
+    const args = ["-fblocks", "-fobjc-runtime=gcc"];
+    if (existsSync(inc)) args.push("-I", inc);
+    args.push("-x", "objective-c", file, "-o", join(dir, "probe"));
+    if (existsSync(lib)) args.push("-L", lib);
+    args.push("-lobjc");
+    const compiled = spawnSync(clang, args, { encoding: "utf8" });
+    if (compiled.status !== 0 && /BlocksRuntime|_NSConcrete/.test(compiled.stderr)) {
+      assert.equal(syntax.status, 0, syntax.stderr);
+      return;
+    }
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const run = spawnSync(join(dir, "probe"), [], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /ok/);
   });

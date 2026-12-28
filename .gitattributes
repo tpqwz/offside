@@ -1,6 +1,7 @@
 # GitHub highlights these with the host language. It does not load editors/tree-sitter.
 *.sc linguist-language=C
 *.scpp linguist-language=C++
+*.sm linguist-language=Objective-C
 *.sjava linguist-language=Java
 *.sjs linguist-language=JavaScript
 *.spas linguist-language=Pascal

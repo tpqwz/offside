@@ -70,6 +70,10 @@ static bool spaced_ext(const char *ext, LangId *lang) {
     *lang = LANG_KOTLIN;
     return true;
   }
+  if (ext_is(ext, ".sm")) {
+    *lang = LANG_OBJC;
+    return true;
+  }
   return false;
 }
 
@@ -102,6 +106,10 @@ static bool host_ext(const char *ext, LangId *lang) {
     *lang = LANG_KOTLIN;
     return true;
   }
+  if (ext_is(ext, ".m") || ext_is(ext, ".mm")) {
+    *lang = LANG_OBJC;
+    return true;
+  }
   return false;
 }
 
@@ -121,7 +129,7 @@ SourceKind classify_file(const char *path, const char *override_lang) {
   if (override_lang != NULL && override_lang[0] != '\0') {
     if (!lang_parse(override_lang, &kind.lang)) {
       kind.ok = false;
-      kind.error = "Unknown language. Use c, cpp, java, javascript, pascal, zig, or kotlin.";
+      kind.error = "Unknown language. Use c, cpp, objc, java, javascript, pascal, zig, or kotlin.";
       return kind;
     }
   } else if (is_spaced) {
@@ -130,7 +138,7 @@ SourceKind classify_file(const char *path, const char *override_lang) {
     kind.lang = host;
   } else {
     kind.ok = false;
-    kind.error = "Cannot tell the language. Use .c/.sc, .cpp/.scpp, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang.";
+    kind.error = "Cannot tell the language. Use .c/.sc, .cpp/.scpp, .m/.mm/.sm, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang.";
     return kind;
   }
   kind.host = is_host && !is_spaced;
@@ -198,6 +206,17 @@ const char *host_file_name(Arena *arena, LangId lang, const char *source_path, c
   }
   if (lang == LANG_CPP) {
     return arena_printf(arena, "%s.cpp", stem);
+  }
+  if (lang == LANG_OBJC) {
+    const char *base = base_name(source_path);
+    size_t n = strlen(base);
+    if ((n >= 3 && ext_is(base + n - 3, ".mm")) || (n >= 6 && ext_is(base + n - 6, ".mm.sm"))) {
+      if (n >= 6 && ext_is(base + n - 6, ".mm.sm")) {
+        return arena_printf(arena, "%.*s.mm", (int)(n - 6), base);
+      }
+      return arena_printf(arena, "%s", base);
+    }
+    return arena_printf(arena, "%s.m", stem);
   }
   return arena_printf(arena, "%s.c", stem);
 }
@@ -289,7 +308,7 @@ void render_host(Arena *arena, const Result *result, const char *source_name, bo
   int *map;
   bool *inside = NULL;
   memset(out, 0, sizeof *out);
-  use_line = line_directives && (result->language == LANG_C || result->language == LANG_CPP);
+  use_line = line_directives && (result->language == LANG_C || result->language == LANG_CPP || result->language == LANG_OBJC);
   if (use_line && result->language == LANG_CPP) {
     inside = string_lines(arena, result);
   }

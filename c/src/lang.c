@@ -92,6 +92,27 @@ static const char *const CPP_KEYWORDS[] = {
   "__restrict__", "__restrict", "__int128", "__thread",
 };
 
+static const char *const OBJC_KEYWORDS[] = {
+  "auto", "break", "case", "char", "const", "continue", "default", "do",
+  "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline",
+  "int", "long", "register", "restrict", "return", "short", "signed", "sizeof",
+  "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+  "volatile", "while", "_Bool", "_Complex", "_Imaginary",
+  "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn", "_Static_assert", "_Thread_local",
+  "alignas", "alignof", "bool", "constexpr", "false", "nullptr", "static_assert",
+  "thread_local", "true", "typeof", "typeof_unqual", "_BitInt",
+  "asm", "__asm__", "__attribute__", "__attribute", "__declspec", "__typeof__",
+  "__typeof_unqual__", "__auto_type", "__volatile__", "__inline__", "__restrict__",
+  "__extension__", "__label__", "__thread", "__alignof__", "__alignof", "__complex__",
+  "__real__", "__imag__", "__int128", "__signed__", "__unsigned__",
+  "id", "Class", "SEL", "IMP", "BOOL", "YES", "NO", "nil", "Nil", "self", "super",
+  "in", "out", "inout", "bycopy", "byref", "oneway", "instancetype",
+  "@interface", "@implementation", "@protocol", "@end", "@class", "@property",
+  "@optional", "@required", "@public", "@private", "@protected", "@package",
+  "@try", "@catch", "@finally", "@throw", "@synchronized", "@autoreleasepool",
+  "@selector", "@encode", "@defs", "@YES", "@NO", "@true", "@false", "@import",
+};
+
 static const char *const CPP_SEMI[] = { "class", "struct", "union", "enum" };
 static const char *const C_SEMI[] = { "struct", "union", "enum" };
 static const char *const ZIG_SEMI[] = { "struct", "union", "enum", "opaque", "error" };
@@ -145,10 +166,11 @@ static const Profile PROFILES[] = {
   { LANG_ZIG, ZIG_KEYWORDS, sizeof ZIG_KEYWORDS / sizeof ZIG_KEYWORDS[0], ZIG_SEMI, 5, false, false, false, &ZIG_HOOKS },
   { LANG_KOTLIN, KOTLIN_KEYWORDS, sizeof KOTLIN_KEYWORDS / sizeof KOTLIN_KEYWORDS[0], NULL, 0, false, false, false, &KOTLIN_HOOKS },
   { LANG_CPP, CPP_KEYWORDS, sizeof CPP_KEYWORDS / sizeof CPP_KEYWORDS[0], CPP_SEMI, 4, true, false, false, &CPP_HOOKS },
+  { LANG_OBJC, OBJC_KEYWORDS, sizeof OBJC_KEYWORDS / sizeof OBJC_KEYWORDS[0], C_SEMI, 3, true, false, false, &OBJC_HOOKS },
 };
 
 const Profile *profile_get(LangId lang) {
-  if (lang > LANG_CPP) {
+  if (lang > LANG_OBJC) {
     return &PROFILES[0];
   }
   return &PROFILES[lang];
@@ -211,6 +233,10 @@ bool lang_parse(const char *text, LangId *out) {
   }
   if (strcmp(text, "kotlin") == 0) {
     *out = LANG_KOTLIN;
+    return true;
+  }
+  if (strcmp(text, "objc") == 0) {
+    *out = LANG_OBJC;
     return true;
   }
   return false;

@@ -159,6 +159,9 @@ static bool text_in(const char *s, size_t n, const char *const *words, size_t nw
 static bool tok_in(const Tok *tok, const char *const *words, size_t nwords);
 
 static SeqOut parse_seq(Converter *cv, int i, bool stop_brace);
+static SeqOut parse_seq_end(Converter *cv, int i, bool stop_brace, bool stop_end);
+static const char *kind_of(Converter *cv, const Tok *tok);
+static Parsed parse_end_frame(Converter *cv, int i);
 static Parsed parse_stmt(Converter *cv, int i);
 static Parsed parse_label(Converter *cv, int i);
 static Parsed parse_case(Converter *cv, int i);
@@ -2299,7 +2302,25 @@ static void push_text_item(Converter *cv, MixVec *items, int chunk, int to) {
   mixvec_push(cv->arena, items, item);
 }
 
+static const char *kind_of(Converter *cv, const Tok *tok) {
+  const char *mapped;
+  if (tok == NULL || tok->text == NULL) {
+    return "";
+  }
+  if (cv->hooks->stmt_kind != NULL) {
+    mapped = cv->hooks->stmt_kind(tok->text, tok->len);
+    if (mapped != NULL) {
+      return mapped;
+    }
+  }
+  return tok->text;
+}
+
 static SeqOut parse_seq(Converter *cv, int i, bool stop_brace) {
+  return parse_seq_end(cv, i, stop_brace, false);
+}
+
+static SeqOut parse_seq_end(Converter *cv, int i, bool stop_brace, bool stop_end) {
   SeqOut seq;
   memset(&seq, 0, sizeof seq);
   while (i < cv->ncode) {
@@ -2310,7 +2331,8 @@ static SeqOut parse_seq(Converter *cv, int i, bool stop_brace) {
       break;
     }
     span = span_covering(cv, tok->start);
-    if (span != NULL && !(stop_brace && tok_is(tok, "}") && tok->start >= span->end)) {
+    if (span != NULL && !(stop_brace && tok_is(tok, "}") && tok->start >= span->end)
+        && !(stop_end && tok_is(tok, "@end") && tok->start >= span->end)) {
       size_t from;
       Str chunk;
       if (cv->mark < span->start) {
@@ -2335,6 +2357,11 @@ static SeqOut parse_seq(Converter *cv, int i, bool stop_brace) {
       continue;
     }
     if (stop_brace && tok_is(tok, "}")) {
+      NodeVec trivia = pull_trivia(cv, tok->start);
+      seq.nodes = vec_concat(cv->arena, &seq.nodes, &trivia);
+      break;
+    }
+    if (stop_end && tok_is(tok, "@end")) {
       NodeVec trivia = pull_trivia(cv, tok->start);
       seq.nodes = vec_concat(cv->arena, &seq.nodes, &trivia);
       break;
@@ -2719,9 +2746,13 @@ static Parsed parse_try(Converter *cv, int i) {
   size_t end = body.end;
   Parsed p;
   memset(&nodes, 0, sizeof nodes);
-  nodevec_push(cv->arena, &nodes, headed(cv, str_lit("try"), WHERE_INLINE, &body, str_empty()));
-  while (tok_is(code_at(cv, next), "catch") || tok_is(code_at(cv, next), "finally")) {
-    if (tok_is(code_at(cv, next), "finally")) {
+  {
+    const Tok *head = code_at(cv, i);
+    nodevec_push(cv->arena, &nodes, headed(cv, head == NULL ? str_lit("try") : str_make(head->text, head->len), WHERE_INLINE, &body, str_empty()));
+  }
+  while (tok_is(code_at(cv, next), "catch") || tok_is(code_at(cv, next), "finally")
+      || strcmp(kind_of(cv, code_at(cv, next)), "catch") == 0 || strcmp(kind_of(cv, code_at(cv, next)), "finally") == 0) {
+    if (tok_is(code_at(cv, next), "finally") || strcmp(kind_of(cv, code_at(cv, next)), "finally") == 0) {
       Parsed rest = parse_finally(cv, next);
       NodeVec flat;
       memset(&flat, 0, sizeof flat);
@@ -2756,7 +2787,10 @@ static Parsed parse_try(Converter *cv, int i) {
 static Parsed parse_finally(Converter *cv, int i) {
   BodyOut body = parse_body(cv, i + 1);
   Parsed p;
-  p.node = headed(cv, str_lit("finally"), WHERE_INLINE, &body, str_empty());
+  {
+    const Tok *head = code_at(cv, i);
+    p.node = headed(cv, head == NULL ? str_lit("finally") : str_make(head->text, head->len), WHERE_INLINE, &body, str_empty());
+  }
   p.next = body.next;
   p.end = body.end;
   return p;
@@ -2970,7 +3004,9 @@ static Parsed parse_general(Converter *cv, int i) {
       break;
     }
     if (cv->hooks->control_breaks && j > i && paren == 0 && bracket == 0
-        && (is_control_tok(tok) || tok_is(tok, "else") || tok_is(tok, "do") || tok_is(tok, "try") || tok_is(tok, "finally"))
+        && (is_control_tok(tok) || tok_is(tok, "else") || tok_is(tok, "do") || tok_is(tok, "try") || tok_is(tok, "finally")
+            || strcmp(kind_of(cv, tok), "try") == 0 || strcmp(kind_of(cv, tok), "catch") == 0
+            || strcmp(kind_of(cv, tok), "finally") == 0 || strcmp(kind_of(cv, tok), "synchronized") == 0)
         && !(cv->hooks->control_joins != NULL && cv->hooks->control_joins(&cv->view, j, i))) {
       break;
     }
@@ -3122,6 +3158,141 @@ static Parsed parse_general(Converter *cv, int i) {
   return p;
 }
 
+static Parsed parse_end_frame(Converter *cv, int i) {
+  const Tok *start = code_at(cv, i);
+  Parsed p;
+  int end = -1;
+  int nest = 0;
+  int k;
+  int depth = 0;
+  bool saw_body = false;
+  int header_to;
+  int start_line;
+  int paren = 0;
+  int bracket = 0;
+  BodyOut body;
+  SeqOut inner;
+  const Tok *close;
+  int next;
+  memset(&body, 0, sizeof body);
+  memset(&p, 0, sizeof p);
+  if (start == NULL) {
+    p.node = node_text(cv->arena, str_empty());
+    p.next = i;
+    p.end = cv->mark;
+    return p;
+  }
+  for (k = i; k < cv->ncode; k++) {
+    if (cv->hooks->end_frame != NULL && cv->hooks->end_frame(cv->view.code, k)) {
+      nest++;
+    } else if (tok_is(code_at(cv, k), "@end")) {
+      nest--;
+      if (nest == 0) {
+        end = k;
+        break;
+      }
+    }
+  }
+  if (end < 0) {
+    note_push(&cv->notes, start->line, "Unclosed @end frame.");
+    return parse_general(cv, i);
+  }
+  for (k = i + 1; k < end; k++) {
+    const Tok *tok = code_at(cv, k);
+    if (tok_is(tok, "(") || tok_is(tok, "[") || tok_is(tok, "{")) {
+      depth++;
+    } else if ((tok_is(tok, ")") || tok_is(tok, "]") || tok_is(tok, "}")) && depth > 0) {
+      depth--;
+    } else if (depth == 0 && (tok_is(tok, "-") || tok_is(tok, "+") || tok_is(tok, "@property") || tok_is(tok, "@required")
+        || tok_is(tok, "@optional") || tok_is(tok, "@public") || tok_is(tok, "@private") || tok_is(tok, "@protected") || tok_is(tok, "@package"))) {
+      saw_body = true;
+      break;
+    } else if (depth == 0 && tok_is(tok, ";")) {
+      p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, start->start, tok->end)));
+      p.next = k + 1;
+      p.end = offset_after(cv, k + 1);
+      return p;
+    }
+  }
+  header_to = i + 1;
+  start_line = start->line;
+  while (header_to < end) {
+    const Tok *tok = code_at(cv, header_to);
+    bool same;
+    if (tok == NULL) {
+      break;
+    }
+    if (tok_is(tok, "{") || tok_is(tok, "-") || tok_is(tok, "+") || tok_is(tok, "@end") || tok_is(tok, "@property")) {
+      break;
+    }
+    if (tok_is(tok, "(")) {
+      paren++;
+    } else if (tok_is(tok, ")") && paren > 0) {
+      paren--;
+    } else if (tok_is(tok, "[")) {
+      bracket++;
+    } else if (tok_is(tok, "]") && bracket > 0) {
+      bracket--;
+    }
+    same = tok->line == start_line || paren > 0 || bracket > 0;
+    if (!same && !tok_is(tok, ":") && !tok_is(tok, "<")) {
+      break;
+    }
+    header_to++;
+  }
+  if (!saw_body && tok_is(code_at(cv, header_to), ";")) {
+    const Tok *semi = code_at(cv, header_to);
+    p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, start->start, semi->end)));
+    p.next = header_to + 1;
+    p.end = offset_after(cv, header_to + 1);
+    return p;
+  }
+  {
+    const Tok *last = code_at(cv, header_to - 1);
+    size_t header_end = last == NULL ? start->end : last->end;
+    Str header = str_strip_line_ht(cv->arena, src_slice(cv, start->start, header_end));
+    if (header_to > 0 && last != NULL && last->end > cv->mark) {
+      cv->mark = last->end;
+    }
+    if (header_to < end && code_at(cv, header_to) != NULL) {
+      body.lead = pull_trivia(cv, code_at(cv, header_to)->start);
+    }
+    inner = parse_seq_end(cv, header_to, false, true);
+    close = code_at(cv, inner.next);
+    next = inner.next;
+    if (tok_is(close, "@end")) {
+      if (close->end > cv->mark) {
+        cv->mark = close->end;
+      }
+      next = inner.next + 1;
+    }
+    body.nodes = vec_concat(cv->arena, &body.lead, &inner.nodes);
+    body.next = next;
+    body.end = offset_after(cv, next);
+    if (cv->hooks->keep_empty) {
+      bool only_comments = true;
+      size_t n;
+      for (n = 0; n < body.nodes.len; n++) {
+        if (body.nodes.items[n] != NULL && body.nodes.items[n]->kind != NK_COMMENT) {
+          only_comments = false;
+          break;
+        }
+      }
+      if (only_comments) {
+        size_t close_end = close == NULL ? start->end : close->end;
+        p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, start->start, close_end)));
+        p.next = next;
+        p.end = offset_after(cv, next);
+        return p;
+      }
+    }
+    p.node = headed(cv, str_trim(header), WHERE_INLINE, &body, str_empty());
+    p.next = next;
+    p.end = offset_after(cv, next);
+    return p;
+  }
+}
+
 static Parsed parse_stmt(Converter *cv, int i) {
   const Tok *tok = code_at(cv, i);
   Parsed p;
@@ -3140,19 +3311,22 @@ static Parsed parse_stmt(Converter *cv, int i) {
   if (cv->hooks->general != NULL && cv->hooks->general(cv->view.code, i)) {
     return parse_general(cv, i);
   }
-  if (is_control_tok(tok)) {
+  if (cv->hooks->end_frame != NULL && cv->hooks->end_frame(cv->view.code, i)) {
+    return parse_end_frame(cv, i);
+  }
+  if (is_control_tok(tok) || strcmp(kind_of(cv, tok), "catch") == 0 || strcmp(kind_of(cv, tok), "synchronized") == 0) {
     return parse_control(cv, i);
   }
   if (tok_is(tok, "do")) {
     return parse_do(cv, i);
   }
-  if (tok_is(tok, "try")) {
+  if (tok_is(tok, "try") || strcmp(kind_of(cv, tok), "try") == 0) {
     return parse_try(cv, i);
   }
   if (tok_is(tok, "else")) {
     return parse_else(cv, i);
   }
-  if (tok_is(tok, "finally")) {
+  if (tok_is(tok, "finally") || strcmp(kind_of(cv, tok), "finally") == 0) {
     return parse_finally(cv, i);
   }
   if (tok_is(tok, ";")) {

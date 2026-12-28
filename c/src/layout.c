@@ -14,7 +14,7 @@ typedef enum {
 } ColonMode;
 
 typedef enum { OP_LBRACE = 0, OP_BEGIN, OP_NONE } Opener;
-typedef enum { CL_RBRACE = 0, CL_END, CL_UNTIL, CL_NONE } Closer;
+typedef enum { CL_RBRACE = 0, CL_END, CL_UNTIL, CL_NONE, CL_AT_END } Closer;
 typedef enum { CK_OTHER = 0, CK_OPEN, CK_CLOSE, CK_MID } CondKind;
 typedef enum { LK_BLANK = 0, LK_COMMENT, LK_DIRECTIVE, LK_CODE } LineKind;
 
@@ -2591,7 +2591,9 @@ static void close_frame(Layout *lx, Frame *frame, int source_line, const char *t
     explode_into(lx, &seg, 1, source_line);
     frame->body_started = true;
   }
-  if (frame->closer == CL_END) {
+  if (frame->closer == CL_AT_END) {
+    brace = "@end";
+  } else if (frame->closer == CL_END) {
     if (frame->dot) {
       brace = "end.";
     } else if (tail != NULL) {
@@ -4500,6 +4502,9 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           || specifier_continues(code, code_n, ahead_code, ahead_n)
           || (ahead_n > 0 && tok_is(&ahead_code[0], "(") && ahead_code[0].col > indent)
           || (hooks->continues != NULL && hooks->continues(here, ahead_span, statement));
+        if (hooks->breaks != NULL && hooks->breaks(here, ahead_span, statement)) {
+          cont = false;
+        }
         if (hooks->begin_end) {
           style_source = pascal_cue_tokens(&lx, index, line, lx.state.paren, &style_n);
           style = pascal_style(arena, style_source, style_n);
@@ -4527,6 +4532,9 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         colon = opens ? COL_BRACE : COL_KEEP;
         if (opens && hooks->keeps_colon != NULL && hooks->keeps_colon(here)) {
           colon = COL_ZLABEL;
+        }
+        if (opens && hooks->end_frame != NULL && hooks->end_frame(hooks->whole_header ? statement : here)) {
+          colon = COL_DROP;
         }
         if (do_while) {
           opens = false;
@@ -4742,6 +4750,10 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           } else {
             opened.opener = style.opener;
             opened.closer = style.closer;
+          }
+          if (hooks->end_frame != NULL && hooks->end_frame(header)) {
+            opened.opener = OP_NONE;
+            opened.closer = CL_AT_END;
           }
           opened.delayed_begin = style.delayed;
           opened.dot = style.dot;

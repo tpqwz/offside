@@ -36,8 +36,8 @@ static const char HELP[] =
   "offside emit <file> [--plain] [--spaced] [--map <file>]\n"
   "offside space <file>\n"
   "\n"
-  "  .sc .scpp .sjava .sjs .spas .szig .skt    spaced source\n"
-  "  .c .h .cpp .hpp .java .js .zig .kt       host C, C++, Java, JavaScript, Zig, Kotlin\n"
+  "  .sc .scpp .sm .sjava .sjs .spas .szig .skt    spaced source\n"
+  "  .c .h .cpp .hpp .m .mm .java .js .zig .kt    host C, C++, Objective-C, Java, JavaScript, Zig, Kotlin\n"
   "  .pas .pp .lpr .dpr .inc    host Pascal\n"
   "\n"
   "  offside run hello.sc -- -O2\n"
@@ -47,7 +47,7 @@ static const char HELP[] =
   "  offside run demo.szig\n"
   "  offside run demo.skt\n"
   "\n"
-  "  --lang c|cpp|java|javascript|pascal|zig|kotlin   ignore the extension\n"
+  "  --lang c|cpp|objc|java|javascript|pascal|zig|kotlin   ignore the extension\n"
   "  --spaced                   host extension, spaced dialect (emit and run)\n"
   "  --map <file>               write \"host-line spaced-line\" pairs (emit)\n"
   "  --cc <compiler>            C compiler, else tcc or cc\n"
@@ -62,6 +62,7 @@ static const char HELP[] =
   "\n"
   "  C: tcc defaults to -std=c99. gcc and clang default to -std=gnu2x.\n"
   "  C++: g++ or clang++ with -std=c++20. OFFSIDE_CXX, CXX, or --cc picks the compiler.\n"
+  "  Objective-C: clang. OFFSIDE_OBJC or --cc picks the compiler. .mm keeps the Objective-C++ host form.\n"
   "  Pascal: Free Pascal (ppcx64). FPC or OFFSIDE_FPC picks the compiler.\n"
   "  Zig: zig run. OFFSIDE_ZIG or --cc picks the compiler.\n"
   "  Kotlin: kotlinc, then java -jar. OFFSIDE_KOTLIN or --cc picks kotlinc.\n"
@@ -209,6 +210,48 @@ static const char *default_cpp_compiler(Arena *arena) {
     }
   }
   return "c++";
+}
+
+static const char *default_objc_compiler(Arena *arena) {
+  const char *env = getenv("OFFSIDE_OBJC");
+  const char *found;
+  if (env != NULL && env[0] != '\0') {
+    return env;
+  }
+  found = which_cmd(arena, "clang");
+  return found != NULL ? found : "clang";
+}
+
+static void add_implicit_objc_flags(ArgList *args, const ArgList *flags) {
+  size_t i;
+  bool blocks = false;
+  bool runtime = false;
+  bool lib = false;
+  for (i = 0; i < flags->len; i++) {
+    if (strcmp(flags->items[i], "-fblocks") == 0) {
+      blocks = true;
+    }
+    if (strncmp(flags->items[i], "-fobjc-runtime", 14) == 0) {
+      runtime = true;
+    }
+    if (strcmp(flags->items[i], "-lobjc") == 0) {
+      lib = true;
+    }
+  }
+  if (!blocks) {
+    args_push(args, "-fblocks");
+  }
+#ifndef __APPLE__
+  if (!runtime) {
+    args_push(args, "-fobjc-runtime=gcc");
+  }
+  if (!lib) {
+    args_push(args, "-lobjc");
+  }
+#else
+  (void)runtime;
+  (void)lib;
+#endif
 }
 
 static const char *default_pascal_compiler(Arena *arena) {
@@ -774,7 +817,7 @@ static int run_c(Arena *arena, const char *compiler, const char *source_path, co
     fputs("offside: cannot make a temporary directory\n", stderr);
     return 1;
   }
-  host_name = host_file_name(arena, result->language == LANG_CPP ? LANG_CPP : LANG_C, source_path, result->code);
+  host_name = host_file_name(arena, result->language == LANG_CPP ? LANG_CPP : result->language == LANG_OBJC ? LANG_OBJC : LANG_C, source_path, result->code);
   host_path = arena_printf(arena, "%s%c%s", dir, DIR_SEP, host_name);
   render_host(arena, result, source_path, report, &rendered);
   if (write_text(host_path, rendered.code) != 0) {
@@ -787,6 +830,8 @@ static int run_c(Arena *arena, const char *compiler, const char *source_path, co
   memset(&args, 0, sizeof args);
   if (result->language == LANG_CPP) {
     add_implicit_cpp_std(&args, cc_flags);
+  } else if (result->language == LANG_OBJC) {
+    add_implicit_objc_flags(&args, cc_flags);
   } else {
     add_implicit_std(&args, compiler, cc_flags);
   }
@@ -1163,7 +1208,7 @@ static int parse_plan(int argc, char **argv, Plan *plan, const char **error) {
       }
       if (strcmp(argv[i], "--lang") == 0 || strcmp(argv[i], "-l") == 0) {
         if (i + 1 >= argc) {
-          *error = "--lang needs c, cpp, java, javascript, pascal, zig, or kotlin.";
+          *error = "--lang needs c, cpp, objc, java, javascript, pascal, zig, or kotlin.";
           return 2;
         }
         plan->lang = argv[++i];
@@ -1242,6 +1287,9 @@ static const char *lang_name(LangId lang) {
   }
   if (lang == LANG_CPP) {
     return "cpp";
+  }
+  if (lang == LANG_OBJC) {
+    return "objc";
   }
   return "c";
 }
@@ -1325,6 +1373,9 @@ static int execute(Plan *plan) {
                  &plan->cc_flags, &plan->program_args, plan->keep, !kind.host);
   } else if (kind.lang == LANG_CPP) {
     code = run_c(scratch, plan->cc != NULL ? plan->cc : default_cpp_compiler(scratch), plan->file, &laid,
+                 &plan->cc_flags, &plan->program_args, plan->keep, !kind.host);
+  } else if (kind.lang == LANG_OBJC) {
+    code = run_c(scratch, plan->cc != NULL ? plan->cc : default_objc_compiler(scratch), plan->file, &laid,
                  &plan->cc_flags, &plan->program_args, plan->keep, !kind.host);
   } else if (kind.lang == LANG_JAVA) {
     code = run_java(scratch, plan->file, &laid, &plan->cc_flags, &plan->program_args, plan->keep, !kind.host);

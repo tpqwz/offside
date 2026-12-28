@@ -1,6 +1,7 @@
 import type { Hooks } from "./hooks.ts";
 import { C_HOOKS } from "./langs/c.ts";
 import { CPP_HOOKS } from "./langs/cpp.ts";
+import { OBJC_HOOKS } from "./langs/objc.ts";
 import { JAVA_HOOKS } from "./langs/java.ts";
 import { JAVASCRIPT_HOOKS } from "./langs/javascript.ts";
 import { KOTLIN_HOOKS } from "./langs/kotlin.ts";
@@ -366,6 +367,71 @@ int main():
     return 1
 `;
 
+const OBJC_KEYWORDS = [
+  ...C_KEYWORDS,
+  "id", "Class", "SEL", "IMP", "BOOL", "YES", "NO", "nil", "Nil", "self", "super",
+  "in", "out", "inout", "bycopy", "byref", "oneway", "instancetype",
+  "@interface", "@implementation", "@protocol", "@end", "@class", "@property",
+  "@optional", "@required", "@public", "@private", "@protected", "@package",
+  "@try", "@catch", "@finally", "@throw", "@synchronized", "@autoreleasepool",
+  "@selector", "@encode", "@defs", "@YES", "@NO", "@true", "@false", "@import",
+];
+
+const OBJC_PROGRAM = `#include <stdio.h>
+#include <objc/runtime.h>
+
+__attribute__((objc_root_class))
+@interface Counter:
+    + (id)new
+    - (int)add:(int)amount
+    - (int)sumWith:(int)a and:(int)b
+
+@implementation Counter:
+    + (id)new:
+        return class_createInstance(self, 0)
+
+    - (int)add:(int)amount:
+        return amount
+
+    - (int)sumWith:(int)a and:(int)b:
+        return a + b
+
+int main(void):
+    Counter *c = [Counter new]
+    [c add:2]
+    int n = [c sumWith:1 and:2]
+    if (n > 0):
+        printf("%d\\n", n)
+    puts("ok")
+    return n == 3 ? 0 : 1
+`;
+
+const OBJC_EDGES = `#include <stdio.h>
+
+@protocol Drawable:
+    - (void)draw
+
+__attribute__((objc_root_class))
+@interface Shape:
+    {
+        int sides
+    }
+    - (void)draw
+
+@implementation Shape:
+    - (void)draw:
+        return
+
+int main(void):
+    const char *name = "ada"
+    void (^show)(int) = ^(int x):
+        printf("%s %d\\n", name, x)
+    show(1)
+    id items = 0
+    [items enumerateObjectsUsingBlock:^(id o, unsigned n, int *stop) { (void)o; (void)n; (void)stop; }]
+    return 0
+`;
+
 function profile(
   id: LangId,
   label: string,
@@ -518,6 +584,24 @@ export const PROFILES: Record<LangId, Profile> = {
     ],
     CPP_HOOKS,
   ),
+  objc: profile(
+    "objc",
+    "Objective-C",
+    "out.m",
+    OBJC_KEYWORDS,
+    { preprocessor: true, templates: false, regex: false, semiClose: ["struct", "union", "enum"] },
+    {
+      cue: "A trailing colon opens a block. Method headers start with - or +. @interface, @implementation, and @protocol close with @end",
+      terminator: "Semicolon on a finished line. Colons inside [message sends] stay inside the brackets",
+      semiClose: "struct, union, and enum close with }; @end frames close with @end",
+      transparent: "Preprocessor lines pass through. @\"…\", @[…], @{…}, and @(…) stay whole. A block whose ] follows the closing brace stays braced",
+    },
+    [
+      { id: "program", label: "Program", source: OBJC_PROGRAM },
+      { id: "edges", label: "Edges", source: OBJC_EDGES },
+    ],
+    OBJC_HOOKS,
+  ),
 };
 
-export const LANGS: LangId[] = ["c", "cpp", "java", "javascript", "pascal", "zig", "kotlin"];
+export const LANGS: LangId[] = ["c", "cpp", "objc", "java", "javascript", "pascal", "zig", "kotlin"];

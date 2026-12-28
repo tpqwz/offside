@@ -10,7 +10,8 @@ typedef enum LangId {
   LANG_PASCAL = 3,
   LANG_ZIG = 4,
   LANG_KOTLIN = 5,
-  LANG_CPP = 6
+  LANG_CPP = 6,
+  LANG_OBJC = 7
 } LangId;
 
 typedef enum TokenKind {

@@ -150,7 +150,7 @@ interface Frame {
   wantsTail: boolean;
   line: number;
   opener: "{" | "begin" | "none";
-  closer: "}" | "end" | "until" | "none";
+  closer: "}" | "end" | "@end" | "until" | "none";
   delayedBegin: boolean;
   bodyStarted: boolean;
   dot: boolean;
@@ -1157,7 +1157,9 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       events.push({ line: sourceLine, message: `Inserted begin for ${frame.name}` });
     }
     const pad = " ".repeat(Math.max(0, frame.headerIndent - 1));
-    const brace = frame.closer === "end"
+    const brace = frame.closer === "@end"
+      ? "@end"
+      : frame.closer === "end"
       ? (frame.dot ? "end." : tail ? `end ${tail};` : withSemi ? "end;" : "end")
       : tail ? (openDecl ? `} ${tail}` : `} ${tail};`) : frame.commaChild ? "}," : (frame.semiOnClose || frame.valueSemi) ? "};" : "}";
     out.push({ segments: [{ text: pad + brace, inserted: true }], sourceLine });
@@ -2073,7 +2075,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     const indentedStar =
       (aheadCode[0]?.text === "*" || aheadCode[0]?.text === "&") && (aheadCode[0]?.col ?? 0) > indentOf(line);
     const cont =
-      isOpenHeader(index, line, next.paren) ||
+      (isOpenHeader(index, line, next.paren) ||
       loneColonNext ||
       bitfield ||
       (!!aheadCode[0] && CONT_START.has(aheadCode[0].text) && aheadCode[0].text !== "=") ||
@@ -2089,7 +2091,8 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       attributeSuffix(aheadCode, afterCode) ||
       specifierContinues(code, aheadCode) ||
       (aheadCode[0]?.text === "(" && (aheadCode[0]?.col ?? 0) > indentOf(line)) ||
-      (hooks.continues?.(code, aheadCode, statementTokens(line)) ?? false);
+      (hooks.continues?.(code, aheadCode, statementTokens(line)) ?? false)) &&
+      !(hooks.breaks?.(code, aheadCode, statementTokens(line)) ?? false);
 
     const styleSource = hooks.beginEnd ? pascalCueTokens(index, line, state.paren) : code;
     let style = hooks.beginEnd ? pascalStyle(styleSource) : null;
@@ -2130,6 +2133,9 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     let colon: "keep" | "brace" | "drop" | "semi" | "begin" | "arm" | "zlabel" = opens ? "brace" : "keep";
     if (opens && hooks.keepsColon?.(code)) {
       colon = "zlabel";
+    }
+    if (opens && hooks.endFrame?.(hooks.wholeHeader ? statementTokens(line) : code)) {
+      colon = "drop";
     }
     if (doWhile) {
       opens = false;
@@ -2271,8 +2277,8 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         kind: shape.kind,
         wantsTail: shape.wantsTail,
         line: line.no,
-        opener: style?.opener ?? "{",
-        closer: style?.closer ?? "}",
+        opener: hooks.endFrame?.(header) ? "none" : (style?.opener ?? "{"),
+        closer: hooks.endFrame?.(header) ? "@end" : (style?.closer ?? "}"),
         delayedBegin: style?.delayed ?? false,
         bodyStarted: false,
         dot: style?.dot ?? false,
