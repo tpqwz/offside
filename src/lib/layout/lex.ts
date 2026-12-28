@@ -267,7 +267,9 @@ export function lex(source: string, profile: Profile): { tokens: Tok[]; notes: L
       }
     };
     eatDigits();
-    if (!hex && !bin && !oct && source[i] === "." && /[0-9]/.test(source[i + 1] ?? "")) {
+    if (hooks.numberSuffix === "cpp" && !hex && !bin && !oct && source[i] === "." && !/[0-9.]/.test(source[i + 1] ?? "")) {
+      bump();
+    } else if (!hex && !bin && !oct && source[i] === "." && /[0-9]/.test(source[i + 1] ?? "")) {
       bump();
       eatDigits();
     }

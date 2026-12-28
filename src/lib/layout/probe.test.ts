@@ -14,6 +14,7 @@ const ROOT = new URL("../../../examples/probe/", import.meta.url);
 
 const PROBES: { lang: LangId; file: string }[] = [
   { lang: "c", file: "c.sc" },
+  { lang: "cpp", file: "cpp.scpp" },
   { lang: "pascal", file: "pascal.spas" },
   { lang: "pascal", file: "boxes.spas" },
   { lang: "java", file: "java.sjava" },
@@ -51,6 +52,24 @@ describe("language probes", () => {
     writeFileSync(file, host);
     const bin = join(dir, "probe");
     const compiled = spawnSync("gcc", ["-std=gnu2x", "-Wall", "-Wextra", "-Werror", file, "-o", bin], { encoding: "utf8" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const run = spawnSync(bin, [], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /ok/);
+  });
+
+  it("compiles the C++ probe", (t) => {
+    const cxx = process.env.OFFSIDE_CXX ?? "g++";
+    if (spawnSync(cxx, ["--version"], { encoding: "utf8" }).status !== 0) {
+      t.skip("a C++ compiler is not installed");
+      return;
+    }
+    const { host } = roundTrip(readFileSync(new URL("cpp.scpp", ROOT), "utf8"), "cpp");
+    const dir = mkdtempSync(join(tmpdir(), "probe-cpp-"));
+    const file = join(dir, "probe.cpp");
+    writeFileSync(file, host);
+    const bin = join(dir, "probe");
+    const compiled = spawnSync(cxx, ["-std=c++20", "-Wall", "-Wextra", "-Werror", file, "-o", bin], { encoding: "utf8" });
     assert.equal(compiled.status, 0, compiled.stderr);
     const run = spawnSync(bin, [], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);

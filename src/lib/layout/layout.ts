@@ -1435,8 +1435,21 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
   /** Tokens of the statement that ends on this line, across the lines it continued from. */
   let carried: Tok[] = [];
   let carriedIndent = 0;
+  /** Statements set aside while a braced body inside them is read. */
+  const outer: { depth: number; tokens: Tok[]; indent: number }[] = [];
   function statementTokens(line: LogicalLine): Tok[] {
-    return carried.length > 0 ? [...carried, ...codeTokens(line)] : codeTokens(line);
+    const code = codeTokens(line);
+    const saved = outer.at(-1);
+    if (saved) {
+      let depth = state.braces.length;
+      let low = depth;
+      for (const tok of code) {
+        if (tok.text === "{") depth++;
+        else if (tok.text === "}") low = Math.min(low, --depth);
+      }
+      if (low <= saved.depth) return [...saved.tokens, ...code];
+    }
+    return carried.length > 0 ? [...carried, ...code] : code;
   }
 
   function statementStartIndent(index: number, line: LogicalLine): number {
@@ -2033,6 +2046,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       flushHeld();
     }
 
+    while (outer.length > 0 && outer.at(-1)!.depth >= state.braces.length) outer.pop();
     const next = classify(line, state, hangText, isLabelColon(index, line), hooks);
     const ahead = nextCode(index);
     const aheadCode = ahead ? codeTokens(ahead) : [];
@@ -2070,7 +2084,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       attributeSuffix(aheadCode, afterCode) ||
       specifierContinues(code, aheadCode) ||
       (aheadCode[0]?.text === "(" && (aheadCode[0]?.col ?? 0) > indentOf(line)) ||
-      (hooks.continues?.(code, aheadCode) ?? false);
+      (hooks.continues?.(code, aheadCode, statementTokens(line)) ?? false);
 
     const styleSource = hooks.beginEnd ? pascalCueTokens(index, line, state.paren) : code;
     let style = hooks.beginEnd ? pascalStyle(styleSource) : null;
@@ -2107,7 +2121,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     ) {
       style = { ...style, dot: true };
     }
-    let opens = next.opens;
+    let opens = next.opens && !hooks.notBlock?.(code, aheadCode);
     let colon: "keep" | "brace" | "drop" | "semi" | "begin" | "arm" | "zlabel" = opens ? "brace" : "keep";
     if (opens && hooks.keepsColon?.(code)) {
       colon = "zlabel";
@@ -2140,13 +2154,13 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       opens = false;
       colon = "drop";
     }
-    if (!opens && hooks.forceOpen?.(code, topKind)) {
+    if (!opens && hooks.forceOpen?.(code, topKind, statementTokens(line))) {
       opens = true;
       colon = "brace";
     }
     const anglesClosed = hooks.beginEnd && code.at(-1)?.text === ">" && anglesBalance(code);
     const trySection = hooks.beginEnd && pascalTrySection(line);
-    const lineHanging = opens || anglesClosed || trySection || hooks.finished?.(code) ? false : next.hanging && !(hooks.beginEnd && code.at(-1)?.text === "^");
+    const lineHanging = opens || anglesClosed || trySection || hooks.finished?.(code, statementTokens(line), aheadCode) ? false : next.hanging && !(hooks.beginEnd && code.at(-1)?.text === "^");
     const effParen = effectiveParen(next.paren, next.braces, next.braceParen);
     const base = terminatorOf(
       line,
@@ -2166,7 +2180,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     if (splitHead && !doWhile && code.at(-1)?.text === ")" && !pascalCueHasStatement(code) && directiveBeforeNext(index, ahead)) term = "";
     if (term === "," && aheadCode[0]?.text === ",") term = "";
     if (term === ";" && aheadCode.length === 1 && aheadCode[0]?.text === ";") term = "";
-    const view: LineView = { code, ahead: aheadCode, indent: indentOf(line), aheadIndent: ahead ? indentOf(ahead) : 0, top: topKind, opens };
+    const view: LineView = { code, ahead: aheadCode, indent: indentOf(line), aheadIndent: ahead ? indentOf(ahead) : 0, top: topKind, opens, open: base === ";", statement: statementTokens(line) };
     if (hooks.terminator) term = hooks.terminator(term, view);
     if (hooks.beginEnd) {
       if (stack.at(-1)?.asm) term = "";
@@ -2276,12 +2290,22 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
       });
     }
     if (hooks.wholeHeader) {
-      const open = !opens && (lineHanging || (cont && base === ";" && term === "") || effParen > 0 || next.bracket > 0);
+      const statement = statementTokens(line);
+      const saved = outer.at(-1);
+      let indent = carried.length > 0 ? Math.min(carriedIndent, indentOf(line)) : indentOf(line);
+      if (saved && statement.length === saved.tokens.length + code.length && statement[0] === saved.tokens[0] && next.braces.length <= saved.depth) {
+        outer.pop();
+        indent = saved.indent;
+      }
+      const open = !opens && (lineHanging || joinString || (cont && base === ";" && term === "") || effParen > 0 || next.bracket > 0);
       if (open) {
-        carriedIndent = carried.length > 0 ? Math.min(carriedIndent, indentOf(line)) : indentOf(line);
-        carried = [...carried, ...code];
+        carriedIndent = indent;
+        carried = statement;
       } else {
         carried = [];
+        if (!opens && next.braces.length > state.braces.length && next.braces.at(-1) === "stmt" && statement.length > 1) {
+          outer.push({ depth: state.braces.length, tokens: statement, indent });
+        }
       }
     }
     state = {

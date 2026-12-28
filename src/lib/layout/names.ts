@@ -8,6 +8,7 @@ const SPACED_EXT: Record<string, LangId> = {
   ".spas": "pascal",
   ".szig": "zig",
   ".skt": "kotlin",
+  ".scpp": "cpp",
 };
 
 /** Host extensions. A header stays a header: engine.h pairs with engine.h.sc. */
@@ -25,6 +26,12 @@ const HOST_EXT: Record<string, LangId> = {
   ".inc": "pascal",
   ".zig": "zig",
   ".kt": "kotlin",
+  ".cpp": "cpp",
+  ".cc": "cpp",
+  ".cxx": "cpp",
+  ".hpp": "cpp",
+  ".hh": "cpp",
+  ".hxx": "cpp",
 };
 
 const HOST_SUFFIX: Record<LangId, string> = {
@@ -34,6 +41,7 @@ const HOST_SUFFIX: Record<LangId, string> = {
   pascal: ".pas",
   zig: ".zig",
   kotlin: ".kt",
+  cpp: ".cpp",
 };
 
 const SPACED_SUFFIX: Record<LangId, string> = {
@@ -43,7 +51,10 @@ const SPACED_SUFFIX: Record<LangId, string> = {
   pascal: ".spas",
   zig: ".szig",
   kotlin: ".skt",
+  cpp: ".scpp",
 };
+
+const CPP_HEADERS = new Set([".hpp", ".hh", ".hxx"]);
 
 export interface NamedSource {
   lang: LangId;
@@ -91,10 +102,12 @@ export function outputName(sourceName: string, lang: LangId, toHost: boolean, ho
   const { base, stem, ext } = splitExt(sourceName);
   if (toHost) {
     if (base.toLowerCase().endsWith(".h.sc")) return base.slice(0, -3);
+    if (lang === "cpp" && ext === ".scpp" && CPP_HEADERS.has(splitExt(stem).ext)) return stem;
     if (lang === "java") return `${javaClassName(hostCode, stem)}.java`;
     return `${stem}${HOST_SUFFIX[lang]}`;
   }
   if (ext === ".h") return `${base}.sc`;
+  if (lang === "cpp" && CPP_HEADERS.has(ext)) return `${base}.scpp`;
   if (lang === "java") return `${javaClassName(hostCode, stem)}.sjava`;
   return `${stem}${SPACED_SUFFIX[lang]}`;
 }

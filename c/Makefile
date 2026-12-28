@@ -12,7 +12,7 @@ ifneq ($(findstring mingw,$(CC)),)
 LDFLAGS += -static
 endif
 
-SRC := src/rt.c src/engine.c src/lang.c src/lex.c src/host.c src/layout.c src/pascal.c src/spaced.c src/main.c
+SRC := src/rt.c src/engine.c src/lang.c src/cpp.c src/lex.c src/host.c src/layout.c src/pascal.c src/spaced.c src/main.c
 BUILD := build
 OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(SRC))
 
@@ -27,7 +27,7 @@ cite:
 $(BUILD)/offside: $(OBJ)
 	$(CC) $(WARN) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS)
 
-$(BUILD)/%.o: src/%.c src/engine.h src/rt.h
+$(BUILD)/%.o: src/%.c src/engine.h src/hooks.h src/rt.h
 	mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(WARN) $(CFLAGS) -c -o $@ $<
 

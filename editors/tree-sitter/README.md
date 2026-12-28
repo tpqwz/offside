@@ -10,6 +10,7 @@ Known limits, on purpose:
 - `?:` at the end of a line, with a deeper next line, can look like a block.
 - Lambdas, `by lazy { }`, and other shapes the dialect leaves braced stay braces. `{` and `}` are punctuation.
 - JavaScript regular-expression literals are not recognized.
+- C++ raw strings are recognized only with an empty delimiter, as in `R"(...)"`.
 - Kotlin string interpolation (`$name`, `${name}`) stays inside the string. Nested block comments are one level deep.
 - Pascal keywords are case-insensitive. A longer word such as `WriteLn` is an identifier, not the keyword `write`.
 - The grammars do not know types.
@@ -19,13 +20,14 @@ Known limits, on purpose:
 | Dialect | Grammar | Extensions | Scope |
 |---|---|---|---|
 | C | `offsidec` | `.sc` | `source.offside.c` |
+| C++ | `offsidecpp` | `.scpp` | `source.offside.cpp` |
 | Java | `offsidejava` | `.sjava` | `source.offside.java` |
 | JavaScript | `offsidejavascript` | `.sjs` | `source.offside.javascript` |
 | Pascal | `offsidepascal` | `.spas` | `source.offside.pascal` |
 | Zig | `offsidezig` | `.szig` | `source.offside.zig` |
 | Kotlin | `offsidekotlin` | `.skt` | `source.offside.kotlin` |
 
-Each grammar directory has `src/parser.c` (ABI 15), `src/scanner.c`, and `queries/highlights.scm`. The scanner logic is shared in `common/scanner.c`. Keep that directory beside the six grammars; the scanners include it.
+Each grammar directory has `src/parser.c` (ABI 15), `src/scanner.c`, and `queries/highlights.scm`. The scanner logic is shared in `common/scanner.c`. Keep that directory beside the seven grammars; the scanners include it.
 
 Samples live in `samples/`. From a grammar directory, with the Tree-sitter CLI 0.25.10:
 
@@ -38,7 +40,7 @@ To regenerate after editing `build-grammars.mjs` or `common/scanner.c`:
 
 ```bash
 node build-grammars.mjs
-for d in offsidec offsidejava offsidejavascript offsidepascal offsidezig offsidekotlin; do
+for d in offsidec offsidecpp offsidejava offsidejavascript offsidepascal offsidezig offsidekotlin; do
   (cd "$d" && tree-sitter generate --abi 15)
 done
 ```
@@ -52,12 +54,13 @@ cd editors/tree-sitter/offsidec
 cc -shared -fPIC -I src -o "$HOME/.local/share/nvim/offsidec.so" src/parser.c src/scanner.c
 ```
 
-Repeat for the other five names. Queries must be on the runtime path as `queries/<grammar>/highlights.scm` (and `folds.scm` if you want folds). Copy each `queries/` directory to `~/.config/nvim/queries/offsidec/` and so on.
+Repeat for the other six names. Queries must be on the runtime path as `queries/<grammar>/highlights.scm` (and `folds.scm` if you want folds). Copy each `queries/` directory to `~/.config/nvim/queries/offsidec/` and so on.
 
 ```lua
 vim.filetype.add({
   extension = {
     sc = "offsidec",
+    scpp = "offsidecpp",
     sjava = "offsidejava",
     sjs = "offsidejavascript",
     spas = "offsidepascal",
@@ -68,6 +71,7 @@ vim.filetype.add({
 
 local parsers = {
   offsidec = "offsidec.so",
+  offsidecpp = "offsidecpp.so",
   offsidejava = "offsidejava.so",
   offsidejavascript = "offsidejavascript.so",
   offsidepascal = "offsidepascal.so",
@@ -108,7 +112,7 @@ name = "offsidec"
 source = { path = "/absolute/path/to/offside/editors/tree-sitter/offsidec" }
 ```
 
-Repeat for `offsidejava` (`.sjava`), `offsidejavascript` (`.sjs`), `offsidepascal` (`.spas`), `offsidezig` (`.szig`), and `offsidekotlin` (`.skt`). Pascal line comments are `//`; `{ }` and `(* *)` are also comments. Then:
+Repeat for `offsidecpp` (`.scpp`), `offsidejava` (`.sjava`), `offsidejavascript` (`.sjs`), `offsidepascal` (`.spas`), `offsidezig` (`.szig`), and `offsidekotlin` (`.skt`). Pascal line comments are `//`; `{ }` and `(* *)` are also comments. Then:
 
 ```bash
 hx --grammar build
@@ -138,7 +142,7 @@ Emacs 29 or later, with `treesit`. Install from the grammar directory (`src/pars
 (treesit-install-language-grammar 'offsidec)
 ```
 
-Repeat for the other five language symbols. `treesit-install-language-grammar` compiles `src/parser.c` and `src/scanner.c`. Load `queries/highlights.scm` with `treesit-font-lock-rules`, mapping `(keyword)` to `font-lock-keyword-face`, `(string)` and `(template)` and `(line_string)` to `font-lock-string-face`, `(comment)` to `font-lock-comment-face`, `(number)` to `font-lock-number-face`, and `(block_colon)`, `(operator)`, and `(punctuation)` to `font-lock-delimiter-face` or `font-lock-operator-face`. File associations: `.sc` to `offsidec`, `.sjava` to `offsidejava`, `.sjs` to `offsidejavascript`, `.spas` to `offsidepascal`, `.szig` to `offsidezig`, `.skt` to `offsidekotlin`.
+Repeat for the other six language symbols. `treesit-install-language-grammar` compiles `src/parser.c` and `src/scanner.c`. Load `queries/highlights.scm` with `treesit-font-lock-rules`, mapping `(keyword)` to `font-lock-keyword-face`, `(string)` and `(template)` and `(line_string)` to `font-lock-string-face`, `(comment)` to `font-lock-comment-face`, `(number)` to `font-lock-number-face`, and `(block_colon)`, `(operator)`, and `(punctuation)` to `font-lock-delimiter-face` or `font-lock-operator-face`. File associations: `.sc` to `offsidec`, `.scpp` to `offsidecpp`, `.sjava` to `offsidejava`, `.sjs` to `offsidejavascript`, `.spas` to `offsidepascal`, `.szig` to `offsidezig`, `.skt` to `offsidekotlin`.
 
 ## VS Code
 

@@ -65,7 +65,18 @@ class Converter implements HostView {
     const seq = this.parseSeq(0, false);
     const trailing = this.pullTrivia(this.source.length);
     const lines = [...seq.nodes, ...trailing].flatMap((node) => this.render(node, 0));
-    return { code: finish(lines), notes: this.notes };
+    if (!this.hooks.keepStrings) return { code: finish(lines), notes: this.notes };
+    const code = finish(lines).replace(/\u0000(\d+)\u0000/g, (_m, n: string) => this.kept[Number(n)] ?? "");
+    return { code, notes: this.notes };
+  }
+
+  /** Multi-line string bodies held out of reindenting. */
+  private kept: string[] = [];
+
+  private tokenText(tok: Tok): string {
+    if (!this.hooks.keepStrings || tok.kind !== "string" || !tok.text.includes("\n")) return tok.text;
+    this.kept.push(tok.text);
+    return `\u0000${this.kept.length - 1}\u0000`;
   }
 
   parseSeq(i: number, stopBrace: boolean): { nodes: Node[]; next: number } {
@@ -358,7 +369,8 @@ class Converter implements HostView {
 
     const pushText = (to: number): void => {
       if (to < chunk) return;
-      const text = this.stripSemis(chunk, to);
+      const raw = this.stripSemis(chunk, to);
+      const text = this.hooks.statement ? this.hooks.statement(raw) : raw;
       if (text.trim()) items.push({ kind: "text", text });
     };
 
@@ -375,7 +387,8 @@ class Converter implements HostView {
         j > i &&
         paren === 0 &&
         bracket === 0 &&
-        (CONTROL.has(tok.text) || tok.text === "else" || tok.text === "do" || tok.text === "try" || tok.text === "finally")
+        (CONTROL.has(tok.text) || tok.text === "else" || tok.text === "do" || tok.text === "try" || tok.text === "finally") &&
+        !this.hooks.controlJoins?.(this, j, i)
       ) {
         break;
       }
@@ -614,7 +627,7 @@ class Converter implements HostView {
       case "comment":
         return reindent(node.text, indent);
       case "text":
-        return reindent(node.text, indent, "min", node.nest === true);
+        return reindent(node.text, indent, "min", node.nest === true && !this.hooks.flatStatement?.(node.text));
       case "group":
         return node.nodes.flatMap((child) => this.render(child, indent));
       case "keep":
@@ -1091,7 +1104,7 @@ class Converter implements HostView {
       if (!tok) continue;
       out += this.source.slice(pos, tok.start);
       const skip = tok.text === ";" && paren === 0 && bracket === 0 && brace === 0;
-      if (!skip) out += tok.text;
+      if (!skip) out += this.tokenText(tok);
       if (tok.text === "(") paren++;
       else if (tok.text === ")" && paren > 0) paren--;
       else if (tok.text === "[") bracket++;

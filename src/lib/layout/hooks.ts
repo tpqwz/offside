@@ -63,6 +63,10 @@ export interface LineView {
   aheadIndent: number;
   top: FrameKind | undefined;
   opens: boolean;
+  /** The engine would have ended this line with a semicolon. */
+  open: boolean;
+  /** The lines carried into this one, followed by this line. */
+  statement: Tok[];
 }
 
 export interface LayoutHooks {
@@ -82,11 +86,13 @@ export interface LayoutHooks {
   commaBody(top: FrameKind | undefined, code: Tok[]): boolean;
   /** The colon stays and the brace follows it. */
   keepsColon?(code: Tok[]): boolean;
-  forceOpen?(code: Tok[], top: FrameKind | undefined): boolean;
-  /** The next line continues this one. */
-  continues?(code: Tok[], ahead: Tok[]): boolean;
+  forceOpen?(code: Tok[], top: FrameKind | undefined, statement: Tok[]): boolean;
+  /** A trailing colon that the next line shows is not a block. */
+  notBlock?(code: Tok[], ahead: Tok[]): boolean;
+  /** The next line continues this one. `statement` holds the lines carried into this one. */
+  continues?(code: Tok[], ahead: Tok[], statement: Tok[]): boolean;
   /** A trailing operator here does not leave the line open. */
-  finished?(code: Tok[]): boolean;
+  finished?(code: Tok[], statement: Tok[], ahead: Tok[]): boolean;
   terminator?(term: Term, line: LineView): Term;
   /** The semicolon goes on a line of its own. */
   termBelow?(code: Tok[]): boolean;
@@ -116,6 +122,8 @@ export interface SpacedHooks {
   general?(code: Tok[], index: number): boolean;
   /** A control keyword at depth zero ends the statement before it. */
   controlBreaks: boolean;
+  /** This control keyword belongs to the statement before it. */
+  controlJoins?(view: HostView, index: number, start: number): boolean;
   lineBreak?(view: HostView, index: number, start: number): boolean;
   statementExpr: boolean;
   krBody: boolean;
@@ -135,6 +143,10 @@ export interface SpacedHooks {
   notCase?(code: Tok[], index: number): boolean;
   /** Keep multi-line string bodies at their own columns. */
   keepStrings?: boolean;
+  /** Rewrite a statement's text before it is indented. */
+  statement?(text: string): string;
+  /** Keep the later lines of this statement at their own relative columns. */
+  flatStatement?(text: string): boolean;
 }
 
 export interface Hooks {

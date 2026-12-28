@@ -1,5 +1,6 @@
 import type { Hooks } from "./hooks.ts";
 import { C_HOOKS } from "./langs/c.ts";
+import { CPP_HOOKS } from "./langs/cpp.ts";
 import { JAVA_HOOKS } from "./langs/java.ts";
 import { JAVASCRIPT_HOOKS } from "./langs/javascript.ts";
 import { KOTLIN_HOOKS } from "./langs/kotlin.ts";
@@ -296,6 +297,75 @@ procedure TBox.Bump:
 end.
 `;
 
+const CPP_KEYWORDS = [
+  "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+  "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+  "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+  "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+  "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+  "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+  "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+  "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+  "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+  "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+  "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq", "override", "final",
+  "__asm__", "__attribute__", "__attribute", "__declspec", "__typeof__", "__extension__",
+  "__restrict__", "__restrict", "__int128", "__thread",
+];
+
+const CPP_PROGRAM = `#include <cstdio>
+#include <vector>
+
+namespace geo:
+    template <typename T>
+    class Stack:
+        public:
+        void push(const T& v):
+            items_.push_back(v)
+        auto size() const -> std::size_t:
+            return items_.size()
+        private:
+        std::vector<T> items_
+
+int main():
+    geo::Stack<int> s
+    for (int i : {1, 2, 3}):
+        s.push(i)
+    auto twice = [](int x):
+        return x * 2
+    std::printf("%d\\n", twice(static_cast<int>(s.size())))
+    return 0
+`;
+
+const CPP_EDGES = `#include <string>
+
+enum class Mode : int:
+    Off
+    On = 2
+
+struct Box:
+    int n
+    Box(int v) : n(v):
+        n += 1
+    bool operator==(const Box& o) const noexcept:
+        return n == o.n
+
+extern "C":
+    int twice(int x):
+        return x * 2
+
+int main():
+    Box b{1}
+    const char* raw = R"x(a "quoted" { brace })x"
+    int big = 1'000
+    try:
+        if (b.n < big):
+            throw std::string(raw)
+    catch (const std::string&):
+        return twice(0)
+    return 1
+`;
+
 function profile(
   id: LangId,
   label: string,
@@ -430,6 +500,24 @@ export const PROFILES: Record<LangId, Profile> = {
     ],
     KOTLIN_HOOKS,
   ),
+  cpp: profile(
+    "cpp",
+    "C++",
+    "out.cpp",
+    CPP_KEYWORDS,
+    { preprocessor: true, templates: false, regex: false, semiClose: ["class", "struct", "union", "enum"] },
+    {
+      cue: "A trailing colon opens a block. Signatures may end in const, noexcept, override, or -> T. public:, private:, and protected: stay labels",
+      terminator: "Semicolon on a finished line. A template<...> line stays open for the declaration under it. Enums and { } initializers get commas",
+      semiClose: "class, struct, union, and enum close with }; a lambda does too. namespace and extern \"C\" close with }",
+      transparent: "Preprocessor lines pass through. Raw strings and digit separators stay whole. Lambdas inside a call stay braced",
+    },
+    [
+      { id: "program", label: "Program", source: CPP_PROGRAM },
+      { id: "edges", label: "Edges", source: CPP_EDGES },
+    ],
+    CPP_HOOKS,
+  ),
 };
 
-export const LANGS: LangId[] = ["c", "java", "javascript", "pascal", "zig", "kotlin"];
+export const LANGS: LangId[] = ["c", "cpp", "java", "javascript", "pascal", "zig", "kotlin"];

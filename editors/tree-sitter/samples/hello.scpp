@@ -1,0 +1,17 @@
+#include <iostream>
+
+namespace demo:
+    template <typename T>
+    class Box:
+        public:
+        explicit Box(T value) : value_(value) {}
+        T get() const:
+            return value_
+        private:
+        T value_
+
+int main():
+    demo::Box<int> box(1'000)
+    auto raw = R"(say "hi")"
+    std::cout << box.get() << ' ' << raw << '\n'
+    return 0

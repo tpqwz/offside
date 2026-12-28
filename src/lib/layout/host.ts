@@ -1,4 +1,6 @@
 import path from "node:path";
+import { PROFILES } from "./languages.ts";
+import { lex } from "./lex.ts";
 import type { LangId, LayoutResult, OutLine } from "./types.ts";
 
 export function lineText(line: OutLine): string {
@@ -25,14 +27,27 @@ export interface HostFile {
  * diagnostics name the spaced file. A backslash continuation is left intact:
  * a `#line` between those lines would be pasted into the macro.
  */
+/** Lines that begin inside a multi-line C++ raw string. */
+function stringLines(result: LayoutResult): Set<number> {
+  const inside = new Set<number>();
+  const source = result.lines.map(lineText).join("\n");
+  for (const tok of lex(source, PROFILES.cpp).tokens) {
+    if (tok.kind !== "string") continue;
+    const span = tok.text.split("\n").length - 1;
+    for (let n = 1; n <= span; n++) inside.add(tok.line - 1 + n);
+  }
+  return inside;
+}
+
 export function renderHost(result: LayoutResult, sourceName: string, lineDirectives: boolean): HostFile {
   const out: string[] = [];
   const lineMap: number[] = [0];
-  const useLine = lineDirectives && result.language === "c";
+  const useLine = lineDirectives && (result.language === "c" || result.language === "cpp");
+  const inString = useLine && result.language === "cpp" ? stringLines(result) : new Set<number>();
   let openContinuation = false;
-  for (const line of result.lines) {
+  for (const [index, line] of result.lines.entries()) {
     const text = lineText(line);
-    if (useLine && !openContinuation) {
+    if (useLine && !openContinuation && !inString.has(index)) {
       out.push(`#line ${line.sourceLine} ${cQuote(sourceName)}`);
       lineMap.push(line.sourceLine);
     }
@@ -76,6 +91,7 @@ const SPACED_EXT: Record<string, LangId> = {
   ".spas": "pascal",
   ".szig": "zig",
   ".skt": "kotlin",
+  ".scpp": "cpp",
 };
 
 const HOST_EXT: Record<string, LangId> = {
@@ -92,9 +108,15 @@ const HOST_EXT: Record<string, LangId> = {
   ".inc": "pascal",
   ".zig": "zig",
   ".kt": "kotlin",
+  ".cpp": "cpp",
+  ".cc": "cpp",
+  ".cxx": "cpp",
+  ".hpp": "cpp",
+  ".hh": "cpp",
+  ".hxx": "cpp",
 };
 
-const LANG_IDS = new Set<LangId>(["c", "java", "javascript", "pascal", "zig", "kotlin"]);
+const LANG_IDS = new Set<LangId>(["c", "java", "javascript", "pascal", "zig", "kotlin", "cpp"]);
 
 export interface SourceKind {
   lang: LangId;
@@ -109,13 +131,13 @@ export function classifyFile(file: string, override?: string): SourceKind {
   let lang: LangId;
   if (override) {
     if (!LANG_IDS.has(override as LangId)) {
-      throw new Error(`Unknown language ${override}. Use c, java, javascript, pascal, zig, or kotlin.`);
+      throw new Error(`Unknown language ${override}. Use c, cpp, java, javascript, pascal, zig, or kotlin.`);
     }
     lang = override as LangId;
   } else if (spaced) lang = spaced;
   else if (host) lang = host;
   else {
-    throw new Error(`Cannot tell the language of ${file}. Use .c/.sc, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang.`);
+    throw new Error(`Cannot tell the language of ${file}. Use .c/.sc, .cpp/.scpp, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang.`);
   }
   return { lang, host: Boolean(host) && !spaced };
 }
@@ -132,5 +154,6 @@ export function hostFileName(lang: LangId, sourcePath: string, code: string): st
   if (lang === "pascal") return `${stem}.pas`;
   if (lang === "zig") return `${stem}.zig`;
   if (lang === "kotlin") return `${stem}.kt`;
+  if (lang === "cpp") return `${stem}.cpp`;
   return `${stem}.c`;
 }

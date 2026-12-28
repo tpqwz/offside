@@ -46,6 +46,9 @@ static bool spaced_ext(const char *ext, LangId *lang):
     if (ext_is(ext, ".szig")):
         *lang = LANG_ZIG
         return true
+    if (ext_is(ext, ".scpp")):
+        *lang = LANG_CPP
+        return true
     if (ext_is(ext, ".skt")):
         *lang = LANG_KOTLIN
         return true
@@ -67,6 +70,9 @@ static bool host_ext(const char *ext, LangId *lang):
     if (ext_is(ext, ".zig")):
         *lang = LANG_ZIG
         return true
+    if (ext_is(ext, ".cpp") || ext_is(ext, ".cc") || ext_is(ext, ".cxx") || ext_is(ext, ".hpp") || ext_is(ext, ".hh") || ext_is(ext, ".hxx")):
+        *lang = LANG_CPP
+        return true
     if (ext_is(ext, ".kt")):
         *lang = LANG_KOTLIN
         return true
@@ -74,8 +80,8 @@ static bool host_ext(const char *ext, LangId *lang):
 
 SourceKind classify_file(const char *path, const char *override_lang):
     SourceKind kind
-    LangId spaced
-    LangId host
+    LangId spaced = LANG_C
+    LangId host = LANG_C
     bool is_spaced
     bool is_host
     const char *ext = ext_of(path)
@@ -88,7 +94,7 @@ SourceKind classify_file(const char *path, const char *override_lang):
     if (override_lang != NULL && override_lang[0] != '\0'):
         if (!lang_parse(override_lang, &kind.lang)):
             kind.ok = false
-            kind.error = "Unknown language. Use c, java, javascript, pascal, zig, or kotlin."
+            kind.error = "Unknown language. Use c, cpp, java, javascript, pascal, zig, or kotlin."
             return kind
     else if (is_spaced):
         kind.lang = spaced
@@ -96,7 +102,7 @@ SourceKind classify_file(const char *path, const char *override_lang):
         kind.lang = host
     else:
         kind.ok = false
-        kind.error = "Cannot tell the language. Use .c/.sc, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang."
+        kind.error = "Cannot tell the language. Use .c/.sc, .cpp/.scpp, .java/.sjava, .js/.sjs, .pas/.spas, .zig/.szig, .kt/.skt, or pass --lang."
         return kind
     kind.host = is_host && !is_spaced
     return kind
@@ -145,6 +151,8 @@ const char *host_file_name(Arena *arena, LangId lang, const char *source_path, c
         return arena_printf(arena, "%s.zig", stem)
     if (lang == LANG_KOTLIN):
         return arena_printf(arena, "%s.kt", stem)
+    if (lang == LANG_CPP):
+        return arena_printf(arena, "%s.cpp", stem)
     return arena_printf(arena, "%s.c", stem)
 
 static bool continues_line(const char *text):
@@ -184,6 +192,31 @@ static const char *join_line(Arena *arena, const OutLine *line):
     buf_free(&buf)
     return out
 
+/* Lines that begin inside a multi-line C++ raw string. */
+static bool *string_lines(Arena *arena, const Result *result):
+    Buf buf
+    LexOut lexed
+    size_t i
+    bool *inside = arena_alloc(arena, (result->nlines + 1u) * sizeof(bool), 1u)
+    memset(inside, 0, (result->nlines + 1u) * sizeof(bool))
+    buf_init(&buf)
+    for (i = 0; i < result->nlines; i++):
+        if (i > 0):
+            buf_putc(&buf, '\n')
+        buf_puts(&buf, join_line(arena, &result->lines[i]))
+    lex_source(arena, buf.data == NULL ? "" : buf.data, buf.len, profile_get(LANG_CPP), &lexed)
+    buf_free(&buf)
+    for (i = 0; i < lexed.ntokens; i++):
+        const Tok *tok = &lexed.tokens[i]
+        size_t k
+        size_t at = (size_t)(tok->line - 1)
+        if (tok->kind != TOK_STRING):
+            continue
+        for (k = 0; k < tok->len; k++):
+            if (tok->text[k] == '\n' && ++at < result->nlines):
+                inside[at] = true
+    return inside
+
 void render_host(Arena *arena, const Result *result, const char *source_name, bool line_directives, HostFile *out):
     Buf buf
     size_t i
@@ -191,8 +224,11 @@ void render_host(Arena *arena, const Result *result, const char *source_name, bo
     bool open_cont = false
     size_t map_len = 1
     int *map
+    bool *inside = NULL
     memset(out, 0, sizeof *out)
-    use_line = line_directives && result->language == LANG_C
+    use_line = line_directives && (result->language == LANG_C || result->language == LANG_CPP)
+    if (use_line && result->language == LANG_CPP):
+        inside = string_lines(arena, result)
     for (i = 0; i < result->nlines; i++):
         map_len++
         if (use_line):
@@ -204,7 +240,7 @@ void render_host(Arena *arena, const Result *result, const char *source_name, bo
     map_len = 1
     for (i = 0; i < result->nlines; i++):
         const char *text = join_line(arena, &result->lines[i])
-        if (use_line && !open_cont):
+        if (use_line && !open_cont && (inside == NULL || !inside[i])):
             buf_puts(&buf, "#line ")
             buf_puts(&buf, arena_printf(arena, "%d", result->lines[i].source_line))
             buf_putc(&buf, ' ')

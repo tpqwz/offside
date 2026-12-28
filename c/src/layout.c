@@ -1,4 +1,4 @@
-#include "engine.h"
+#include "hooks.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +13,6 @@ typedef enum {
   COL_ZLABEL
 } ColonMode;
 
-typedef enum { BR_INIT = 0, BR_STMT } BraceKind;
-typedef enum { FK_BLOCK = 0, FK_ENUM, FK_STRUCT, FK_UNION, FK_OPAQUE, FK_ERROR, FK_SWITCH } FrameKind;
 typedef enum { OP_LBRACE = 0, OP_BEGIN, OP_NONE } Opener;
 typedef enum { CL_RBRACE = 0, CL_END, CL_UNTIL, CL_NONE } Closer;
 typedef enum { CK_OTHER = 0, CK_OPEN, CK_CLOSE, CK_MID } CondKind;
@@ -101,6 +99,12 @@ typedef struct SegBuf {
   size_t cap;
 } SegBuf;
 
+typedef struct Outer {
+  size_t depth;
+  TokSpan tokens;
+  int indent;
+} Outer;
+
 typedef struct Layout {
   Arena *arena;
   const Profile *profile;
@@ -131,6 +135,12 @@ typedef struct Layout {
   LogicalLine *held;
   size_t nheld;
   size_t heldcap;
+  /* Tokens of a statement that continues onto the next line. */
+  TokSpan carried;
+  int carried_indent;
+  Outer *outer;
+  size_t nouter;
+  size_t outercap;
 } Layout;
 
 static const char *const HANGING[] = {
@@ -625,39 +635,51 @@ static void aggregate_info(const Tok *tokens, size_t n, FrameKind *kind, bool *w
   *wants_tail = true;
 }
 
-static bool opens_block(const Tok *code, size_t n, bool block_colon, bool label_colon, LangId lang) {
-  size_t i;
-  if (!block_colon) {
-    return false;
-  }
-  if (lang == LANG_ZIG) {
+static bool label_line(TokSpan code) {
+  if (code.n > 0 && (span_is(code, 0, "case") || span_is(code, 0, "default"))) {
     return true;
   }
-  if (n > 0 && (tok_is(&code[0], "case") || tok_is(&code[0], "default"))) {
+  return code.n == 2 && code.t[0].kind == TOK_IDENT && span_is(code, 1, ":");
+}
+
+bool layout_base_opens(TokSpan code, bool label_colon) {
+  int i;
+  if (label_line(code)) {
     return false;
   }
-  if (n == 2 && code[0].kind == TOK_IDENT && tok_is(&code[1], ":")) {
-    return false;
-  }
-  if (n == 1 && tok_is(&code[0], ":")) {
+  if (code.n == 1 && span_is(code, 0, ":")) {
     return !label_colon;
   }
-  if (lang == LANG_KOTLIN) {
-    if (n >= 2 && (tok_is(&code[n - 2u], ")") || tok_is(&code[n - 2u], "=>") || tok_is(&code[n - 2u], "->"))) {
-      return true;
-    }
-    for (i = 0; i < n; i++) {
-      if (code[i].kind == TOK_KEYWORD && HAS(KOTLIN_OPEN, code[i].text, code[i].len)) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (n >= 2 && (tok_is(&code[n - 2u], ")") || tok_is(&code[n - 2u], "=>"))) {
+  if (code.n >= 2 && (span_is(code, code.n - 2, ")") || span_is(code, code.n - 2, "=>"))) {
     return true;
   }
-  for (i = 0; i < n; i++) {
-    if (HAS(HEADER_KEYWORDS, code[i].text, code[i].len)) {
+  for (i = 0; i < code.n; i++) {
+    if (HAS(HEADER_KEYWORDS, code.t[i].text, code.t[i].len)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool layout_zig_opens(TokSpan code, bool label_colon) {
+  (void)code;
+  (void)label_colon;
+  return true;
+}
+
+bool layout_kotlin_opens(TokSpan code, bool label_colon) {
+  int i;
+  if (label_line(code)) {
+    return false;
+  }
+  if (code.n == 1 && span_is(code, 0, ":")) {
+    return !label_colon;
+  }
+  if (code.n >= 2 && (span_is(code, code.n - 2, ")") || span_is(code, code.n - 2, "=>") || span_is(code, code.n - 2, "->"))) {
+    return true;
+  }
+  for (i = 0; i < code.n; i++) {
+    if (code.t[i].kind == TOK_KEYWORD && HAS(KOTLIN_OPEN, code.t[i].text, code.t[i].len)) {
       return true;
     }
   }
@@ -823,27 +845,33 @@ static bool control_continues(const Tok *code, size_t n, const Tok *ahead, size_
   return an > 0 && ahead[0].col > line_indent;
 }
 
-static BraceKind brace_kind_at(const Tok *code, size_t n, size_t index, const char *hang, LangId lang) {
+BraceKind layout_kotlin_brace(TokSpan code, int index, const char *hang) {
+  (void)code;
+  (void)index;
+  (void)hang;
+  return BR_STMT;
+}
+
+BraceKind layout_zig_brace(TokSpan code, int index, const char *hang) {
+  const Tok *prev;
+  (void)hang;
+  if (index <= 0 || index > code.n) {
+    return BR_STMT;
+  }
+  prev = &code.t[index - 1];
+  if (tok_is(prev, "=") || tok_is(prev, ",") || tok_is(prev, "{") || tok_is(prev, ".") || prev->kind == TOK_IDENT) {
+    return BR_INIT;
+  }
+  return BR_STMT;
+}
+
+BraceKind layout_base_brace(TokSpan span, int at, const char *hang) {
+  const Tok *code = span.t;
+  size_t n = (size_t)span.n;
+  size_t index = (size_t)at;
   const Tok *prev;
   int depth;
   size_t i;
-  if (lang == LANG_KOTLIN) {
-    (void)code;
-    (void)n;
-    (void)index;
-    (void)hang;
-    return BR_STMT;
-  }
-  if (lang == LANG_ZIG) {
-    if (index == 0 || index > n) {
-      return BR_STMT;
-    }
-    prev = &code[index - 1u];
-    if (tok_is(prev, "=") || tok_is(prev, ",") || tok_is(prev, "{") || tok_is(prev, ".") || prev->kind == TOK_IDENT) {
-      return BR_INIT;
-    }
-    return BR_STMT;
-  }
   if (index == 0 || index > n) {
     return (hang != NULL && (strcmp(hang, "=") == 0 || strcmp(hang, ",") == 0)) ? BR_INIT : BR_STMT;
   }
@@ -1183,7 +1211,7 @@ static bool code_has(const Tok *code, size_t n, const char *text) {
   return false;
 }
 
-static Classified classify_line(const LogicalLine *line, const LayoutState *state, const char *hang, bool label_colon, LangId lang) {
+static Classified classify_line(const LogicalLine *line, const LayoutState *state, const char *hang, bool label_colon, const LayoutHooks *hooks) {
   Classified out;
   size_t n = 0;
   size_t i;
@@ -1202,7 +1230,7 @@ static Classified classify_line(const LogicalLine *line, const LayoutState *stat
     } else if (tok_is(&code[i], "]") && local.bracket > 0) {
       local.bracket--;
     } else if (tok_is(&code[i], "{")) {
-      BraceKind kind = brace_kind_at(code, n, i, hang, lang);
+      BraceKind kind = hooks->brace_kind(span_of(code, n), (int)i, hang);
       if (i == 0 && local.nbraces > 0 && local.braces[local.nbraces - 1u] == BR_INIT) {
         kind = BR_INIT;
       }
@@ -1213,7 +1241,7 @@ static Classified classify_line(const LogicalLine *line, const LayoutState *stat
       if (kind == BR_INIT && (local.nbraces == 0 || local.braces[local.nbraces - 1u] != BR_INIT)) {
         out.closed_init = true;
       }
-    } else if (tok_is(&code[i], "?") && lang != LANG_ZIG && lang != LANG_KOTLIN) {
+    } else if (tok_is(&code[i], "?") && hooks->ternary) {
       local.ternary++;
     } else if (tok_is(&code[i], ":")) {
       bool is_last = i + 1u == n;
@@ -1221,7 +1249,7 @@ static Classified classify_line(const LogicalLine *line, const LayoutState *stat
         local.ternary--;
       } else if (is_last && at_statement_level(local.braces, local.brace_paren, local.nbraces, local.paren, local.bracket)) {
         block_colon = true;
-      } else if (is_last && lang == LANG_JAVASCRIPT && i > 0 && tok_is(&code[i - 1u], ")") && local.bracket == 0
+      } else if (is_last && hooks->colon_in_init != NULL && hooks->colon_in_init(span_of(code, n), (int)i) && local.bracket == 0
         && local.nbraces > 0 && local.braces[local.nbraces - 1u] == BR_INIT) {
         block_colon = true;
         state_push_brace(&local, BR_STMT, local.paren);
@@ -1229,7 +1257,7 @@ static Classified classify_line(const LogicalLine *line, const LayoutState *stat
       }
     }
   }
-  out.opens = opens_block(code, n, block_colon, label_colon, lang);
+  out.opens = block_colon && hooks->opens(span_of(code, n), label_colon);
   out.hanging = !out.opens && n > 0 && (HAS(HANGING, code[n - 1u].text, code[n - 1u].len) || local.ternary > 0);
   out.ternary = local.ternary;
   out.paren = local.paren;
@@ -2452,7 +2480,7 @@ static void emit_logical(Layout *lx, const LogicalLine *line, const char *termin
 static void note_inline_cond(Layout *lx, const LogicalLine *line) {
   Frame *top;
   size_t i;
-  if (lx->profile->id != LANG_PASCAL || line_kind(line) != LK_CODE || lx->nstack == 0) {
+  if (!lx->profile->hooks->layout.begin_end || line_kind(line) != LK_CODE || lx->nstack == 0) {
     return;
   }
   top = &lx->stack[lx->nstack - 1u];
@@ -2496,7 +2524,7 @@ static void flush_held(Layout *lx) {
             top->cond_depth--;
           }
         }
-        if (lx->profile->id == LANG_PASCAL && indent_of(line) >= top->body_indent) {
+        if (lx->profile->hooks->layout.begin_end && indent_of(line) >= top->body_indent) {
           if (role == CK_OPEN) {
             top->body_cond++;
           } else if (role == CK_CLOSE && top->body_cond > 0) {
@@ -2754,7 +2782,7 @@ static void close_statement(Layout *lx, Frame *frame, int source_line, bool atta
      {$IFDEF} skips the end and the next case label falls outside the case.
      An {$ENDIF} that wraps a case-else stays after `end` and must not grow a
      semicolon: {$ENDIF}; is an empty arm when that else is compiled out. */
-  can_move = statement && lx->profile->id == LANG_PASCAL && frame->closer == CL_END && !frame->dot && !frame->skip_shell;
+  can_move = statement && lx->profile->hooks->layout.begin_end && frame->closer == CL_END && !frame->dot && !frame->skip_shell;
   closes = can_move ? take_trailing_closes(lx, frame->header_indent, &nclose) : NULL;
   if (nclose > 0 && frame->body_cond > 0) {
     int remaining = frame->body_cond;
@@ -3651,9 +3679,186 @@ static void free_logical(LogicalLine *lines, size_t n) {
   free(lines);
 }
 
+static TokSpan span_copy(Arena *arena, TokSpan s) {
+  Tok *out;
+  if (s.n <= 0) {
+    return span_of(NULL, 0);
+  }
+  out = arena_alloc(arena, (size_t)s.n * sizeof(Tok), _Alignof(Tok));
+  memcpy(out, s.t, (size_t)s.n * sizeof(Tok));
+  return span_of(out, (size_t)s.n);
+}
+
+static TokSpan span_join(Arena *arena, TokSpan a, TokSpan b) {
+  Tok *out;
+  if (a.n <= 0) {
+    return b;
+  }
+  out = arena_alloc(arena, (size_t)(a.n + b.n) * sizeof(Tok), _Alignof(Tok));
+  memcpy(out, a.t, (size_t)a.n * sizeof(Tok));
+  if (b.n > 0) {
+    memcpy(out + a.n, b.t, (size_t)b.n * sizeof(Tok));
+  }
+  return span_of(out, (size_t)(a.n + b.n));
+}
+
+static TokSpan statement_tokens(Layout *lx, TokSpan code, bool *resumed) {
+  *resumed = false;
+  if (lx->nouter > 0) {
+    const Outer *saved = &lx->outer[lx->nouter - 1u];
+    long depth = (long)lx->state.nbraces;
+    long low = depth;
+    int i;
+    for (i = 0; i < code.n; i++) {
+      if (span_is(code, i, "{")) {
+        depth++;
+      } else if (span_is(code, i, "}")) {
+        depth--;
+        if (depth < low) {
+          low = depth;
+        }
+      }
+    }
+    if (low <= (long)saved->depth) {
+      *resumed = true;
+      return span_join(lx->arena, saved->tokens, code);
+    }
+  }
+  return span_join(lx->arena, lx->carried, code);
+}
+
+bool layout_js_colon_in_init(TokSpan code, int index) {
+  return index > 0 && span_is(code, index - 1, ")");
+}
+
+bool layout_zig_suffix(FrameKind kind, TokSpan code) {
+  return zig_suffix_line(code.t, (size_t)code.n)
+    && (kind == FK_STRUCT || kind == FK_UNION || kind == FK_ENUM || kind == FK_OPAQUE || kind == FK_ERROR);
+}
+
+bool layout_zig_no_glue(TokSpan code, const char *head, bool has_top, FrameKind top) {
+  (void)code;
+  return has_top && top == FK_SWITCH && head != NULL && strcmp(head, "else") == 0;
+}
+
+bool layout_kotlin_no_glue(TokSpan code, const char *head, bool has_top, FrameKind top) {
+  (void)head;
+  (void)has_top;
+  (void)top;
+  return code_has(code.t, (size_t)code.n, "->");
+}
+
+bool layout_base_comma_body(FrameKind top, TokSpan code) {
+  (void)code;
+  return top == FK_SWITCH || top == FK_ENUM || top == FK_ERROR;
+}
+
+bool layout_zig_comma_body(FrameKind top, TokSpan code) {
+  bool container = top == FK_ENUM || top == FK_ERROR || top == FK_STRUCT || top == FK_UNION || top == FK_OPAQUE;
+  return top == FK_SWITCH || (container && zig_container_line(code.t, (size_t)code.n));
+}
+
+bool layout_kotlin_comma_body(FrameKind top, TokSpan code) {
+  if (top == FK_ENUM && code.n > 0 && code.t[0].kind == TOK_KEYWORD) {
+    return false;
+  }
+  return layout_base_comma_body(top, code);
+}
+
+bool layout_zig_keeps_colon(TokSpan code) {
+  return zig_keeps_colon(code.t, (size_t)code.n);
+}
+
+bool layout_kotlin_force_open(TokSpan code, bool has_top, FrameKind top, TokSpan statement) {
+  (void)statement;
+  return has_top && top == FK_ENUM && code.n > 0 && code.t[0].kind != TOK_KEYWORD && span_is(code, code.n - 1, ":");
+}
+
+static bool kotlin_enum_member(const LineView *line) {
+  return !line->opens && line->has_top && line->top == FK_ENUM
+    && !(line->code.n > 0 && line->code.t[0].kind == TOK_KEYWORD) && line->ahead.n > 0
+    && line->ahead.t[0].kind == TOK_KEYWORD && line->ahead_indent == line->indent;
+}
+
+const char *layout_kotlin_terminator(const char *term, const LineView *line) {
+  TokSpan code = line->code;
+  TokSpan ahead = line->ahead;
+  size_t n = (size_t)code.n;
+  if (strcmp(term, ";") == 0 && ahead.n > 0
+      && (span_is(ahead, 0, "get") || span_is(ahead, 0, "set") || span_is(ahead, 0, "where"))
+      && (depth0_text(code.t, n, "val") || depth0_text(code.t, n, "var") || depth0_text(code.t, n, "fun"))) {
+    term = "";
+  }
+  if (strcmp(term, ";") == 0 && kotlin_annotation_only(code.t, n)) {
+    term = "";
+  }
+  if (kotlin_enum_member(line)) {
+    if (code.n > 0 && (span_is(code, code.n - 1, ";") || span_is(code, code.n - 1, ","))) {
+      term = "";
+    } else if (code.n > 0) {
+      term = ";";
+    }
+  }
+  return term;
+}
+
+bool layout_zig_term_below(TokSpan code) {
+  return code.n == 1 && code.t[0].kind == TOK_STRING
+    && code.t[0].len >= 2u && code.t[0].text[0] == '\\' && code.t[0].text[1] == '\\';
+}
+
+bool layout_kotlin_comma_to_semi(const LineView *line) {
+  return kotlin_enum_member(line) && line->code.n > 0 && span_is(line->code, line->code.n - 1, ",");
+}
+
+void layout_zig_frame(TokSpan code, FrameShape *shape, bool has_top, FrameKind top, bool inherited) {
+  const Tok *t = code.t;
+  size_t n = (size_t)code.n;
+  shape->wants_tail = false;
+  if (zig_inline_container(t, n)) {
+    shape->kind = FK_BLOCK;
+  } else if (shape->kind == FK_BLOCK && !zig_has_fn(t, n) && zig_paren_container(t, n, "union")) {
+    shape->kind = FK_UNION;
+  } else if (shape->kind == FK_BLOCK && !zig_has_fn(t, n) && zig_paren_container(t, n, "enum")) {
+    shape->kind = FK_ENUM;
+  }
+  if (zig_switch(t, n)) {
+    shape->kind = FK_SWITCH;
+  }
+  shape->value_semi = zig_value_semi(t, n) || inherited;
+  shape->comma_child = has_top && top == FK_SWITCH;
+}
+
+void layout_kotlin_frame(TokSpan code, FrameShape *shape, bool has_top, FrameKind top, bool inherited) {
+  int i;
+  int paren = 0;
+  (void)inherited;
+  shape->wants_tail = false;
+  for (i = 0; i < code.n; i++) {
+    if (span_is(code, i, "(")) {
+      paren++;
+    } else if (span_is(code, i, ")") && paren > 0) {
+      paren--;
+    } else if (paren == 0 && code.t[i].kind == TOK_KEYWORD && span_is(code, i, "enum")) {
+      shape->kind = FK_ENUM;
+      break;
+    }
+  }
+  shape->value_semi = kotlin_value_semi(code.t, (size_t)code.n);
+  shape->enum_const = has_top && top == FK_ENUM && (code.n == 0 || code.t[0].kind != TOK_KEYWORD);
+}
+
+void layout_java_frame(TokSpan code, FrameShape *shape, bool has_top, FrameKind top, bool inherited) {
+  (void)has_top;
+  (void)top;
+  (void)inherited;
+  shape->value_semi = java_anon_value(code.t, (size_t)code.n);
+}
+
 Result layout_source(const char *source, size_t len, LangId lang) {
   Arena *arena = arena_new();
   const Profile *profile = profile_get(lang);
+  const LayoutHooks *hooks = &profile->hooks->layout;
   LexOut lexed;
   Layout lx;
   size_t index;
@@ -3694,7 +3899,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
       char *text = join_text(arena, line->tokens, line->ntokens);
       int col = col_of(line);
       CondKind role = cond_kind(arena, text);
-      if (profile->id == LANG_C) {
+      if (hooks->directive_indent) {
         if (lx.has_pending && col > lx.pending.header_indent) {
           Frame body = lx.pending;
           body.body_indent = col;
@@ -3759,7 +3964,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
       continue;
     }
     code = code_tokens(line, &code_n);
-    if (profile->id == LANG_PASCAL && lx.hanging && indent_of(line) <= lx.hang_indent) {
+    if (hooks->begin_end && lx.hanging && indent_of(line) <= lx.hang_indent) {
       const char *head = code_n == 0 ? "" : lower_tok(arena, &code[0]);
       if (HAS_C(FRESH_HEAD, head)) {
         if (lx.nout > 0) {
@@ -3812,10 +4017,10 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         free(ahead);
       }
       if (!suppressed) {
-        const char *head_now = profile->id == LANG_PASCAL ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
+        const char *head_now = hooks->begin_end ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
         if (lx.has_pending && indent <= lx.pending.header_indent
             && !(lx.pending.wants_tail && indent == lx.pending.header_indent && is_declarator_tail(line))) {
-          if (profile->id == LANG_PASCAL && lx.pending.keep_open
+          if (hooks->begin_end && lx.pending.keep_open
               && indent == lx.pending.header_indent && pascal_try_section(arena, line)) {
             /* `try:` then `except:` is an empty protected block. Keep the try open. */
             Frame body = lx.pending;
@@ -3823,7 +4028,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             push_stack(&lx, body);
             lx.has_pending = false;
           } else {
-            const char *end_mod = profile->id == LANG_PASCAL && indent == lx.pending.header_indent ? pascal_end_modifier(arena, line) : NULL;
+            const char *end_mod = hooks->begin_end && indent == lx.pending.header_indent ? pascal_end_modifier(arena, line) : NULL;
             bool on_handler = lx.pending.name != NULL && rt_eq_ci(lx.pending.name, strlen(lx.pending.name), "on");
             bool else_word = strcmp(head_now, "else") == 0 || strcmp(head_now, "otherwise") == 0;
             bool attaches_now = (else_word || strcmp(head_now, "catch") == 0) && !on_handler;
@@ -3860,7 +4065,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           if (bitfield && indent > indent_of(line)) {
             break;
           }
-          if (profile->id == LANG_PASCAL && top->keep_open && indent == top->header_indent && pascal_try_section(arena, line)) {
+          if (hooks->begin_end && top->keep_open && indent == top->header_indent && pascal_try_section(arena, line)) {
             const char *section = code_n == 0 ? "" : lower_tok(arena, &code[0]);
             if (top->arm != NULL && top->arm[0] != '\0' && section[0] != '\0' && strcmp(top->arm, section) != 0) {
               note_push(&lx.notes, line->no, arena_printf(arena, "This try already has %s. A Pascal try takes except or finally, not both — nest a second try.", top->arm));
@@ -3878,7 +4083,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           }
           free(inner);
           free(outer);
-          if (profile->id == LANG_KOTLIN && top->kotlin_enum_const && lx.nstack > 1u) {
+          if (hooks->enum_const_close && top->kotlin_enum_const && lx.nstack > 1u) {
             Frame *parent = &lx.stack[lx.nstack - 2u];
             if (parent->kind == FK_ENUM && indent == parent->body_indent && code_n > 0) {
               if (code[0].kind == TOK_KEYWORD) {
@@ -3892,9 +4097,8 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           last_closed = top->header_indent;
           decl_tail = top->wants_tail && is_declarator_tail(line);
           attr_tail = top->closer == CL_RBRACE && top->semi_on_close && is_attribute_line(code, code_n);
-          end_mod = profile->id == LANG_PASCAL ? pascal_end_modifier(arena, line) : NULL;
-          bool zig_tail = profile->id == LANG_ZIG && zig_suffix_line(code, code_n)
-            && (top->kind == FK_STRUCT || top->kind == FK_UNION || top->kind == FK_ENUM || top->kind == FK_OPAQUE || top->kind == FK_ERROR);
+          end_mod = hooks->begin_end ? pascal_end_modifier(arena, line) : NULL;
+          bool zig_tail = hooks->suffix != NULL && hooks->suffix(top->kind, span_of(code, code_n));
           tail = !absorbed && stack_body_ok(&lx, indent) && indent == top->header_indent && (decl_tail || attr_tail || end_mod != NULL || zig_tail);
           if (tail) {
             SegBuf rendered = render_line(arena, line, COL_KEEP, "", false);
@@ -3909,7 +4113,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           } else {
             bool on_handler;
             bool else_word;
-            word = profile->id == LANG_PASCAL ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
+            word = hooks->begin_end ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
             on_handler = top->name != NULL && rt_eq_ci(top->name, strlen(top->name), "on");
             else_word = strcmp(word, "else") == 0 || strcmp(word, "otherwise") == 0;
             attaches = (else_word || strcmp(word, "catch") == 0) && !on_handler;
@@ -3930,7 +4134,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
               }
             }
           }
-          if (!aligned && profile->id != LANG_PASCAL) {
+          if (!aligned && !hooks->begin_end) {
             note_push(&lx.notes, line->no, arena_printf(arena, "Indent column %d is not an open block boundary.", indent));
           }
         }
@@ -3950,7 +4154,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             note_push(&lx.notes, lx.pending.line, arena_printf(arena, "%s has no indented body.", lx.pending.name));
             free(rendered.items);
           } else {
-            const char *pending_head = profile->id == LANG_PASCAL ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
+            const char *pending_head = hooks->begin_end ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
             bool on_handler = lx.pending.name != NULL && rt_eq_ci(lx.pending.name, strlen(lx.pending.name), "on");
             bool else_word = strcmp(pending_head, "else") == 0 || strcmp(pending_head, "otherwise") == 0;
             bool attaches = (else_word || strcmp(pending_head, "catch") == 0) && !on_handler;
@@ -3968,6 +4172,9 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           lx.has_pending = false;
         }
       }
+      if (closed > 0 || absorbed) {
+        lx.carried.n = 0;
+      }
       if (absorbed) {
         lx.hanging = absorbed_hang;
         lx.hang_text = absorbed_hang ? "," : "";
@@ -3979,7 +4186,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         continue;
       }
       {
-        const char *head_word = profile->id == LANG_PASCAL ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
+        const char *head_word = hooks->begin_end ? (code_n == 0 ? "" : lower_tok(arena, &code[0])) : (code_n == 0 ? "" : code[0].text);
         bool do_while = lx.expect_while && strcmp(head_word, "while") == 0;
         bool directive_between = false;
         bool glue_word;
@@ -4002,7 +4209,6 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         bool lone_colon_next;
         bool join_string;
         bool in_enum;
-        bool kotlin_enum_member;
         bool indented_star;
         bool cont;
         size_t style_n = 0;
@@ -4014,6 +4220,13 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         const char *term;
         bool line_hanging;
         int eff;
+        TokSpan here = span_of(code, code_n);
+        TokSpan ahead_span;
+        TokSpan statement = here;
+        bool resumed = false;
+        bool has_top;
+        FrameKind top_frame;
+        LineView view;
         memset(&style, 0, sizeof style);
         lx.expect_while = false;
         for (h = 0; h < lx.nheld; h++) {
@@ -4025,12 +4238,11 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           }
         }
         glue_word = strcmp(head_word, "else") == 0 || strcmp(head_word, "catch") == 0 || strcmp(head_word, "otherwise") == 0
-          || (profile->id != LANG_PASCAL && strcmp(head_word, "finally") == 0) || do_while;
+          || (!hooks->begin_end && strcmp(head_word, "finally") == 0) || do_while;
         attaches = closed >= 1 && last_closed == indent;
-        glue = code_n > 0 && (code[0].kind == TOK_KEYWORD || profile->id == LANG_PASCAL) && glue_word && attaches && !directive_between && only_trivia
+        glue = code_n > 0 && (code[0].kind == TOK_KEYWORD || hooks->begin_end) && glue_word && attaches && !directive_between && only_trivia
           && !no_else_glue
-          && !(profile->id == LANG_ZIG && lx.nstack > 0 && lx.stack[lx.nstack - 1u].kind == FK_SWITCH && head_word != NULL && strcmp(head_word, "else") == 0)
-          && !(profile->id == LANG_KOTLIN && code_has(code, code_n, "->"));
+          && !(hooks->no_glue != NULL && hooks->no_glue(here, head_word, lx.nstack > 0, lx.nstack > 0 ? lx.stack[lx.nstack - 1u].kind : FK_BLOCK));
         if (!no_else_glue && attaches && glue_word && lx.nout > 0) {
           size_t at = lx.nout;
           size_t skipped = 0;
@@ -4080,6 +4292,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           }
           lx.hanging = false;
           lx.hang_text = "";
+          lx.carried.n = 0;
           free(code);
           continue;
         }
@@ -4106,7 +4319,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             prefix[0].inserted = true;
             nprefix = 1;
             lx.nout--;
-          } else if (profile->id == LANG_PASCAL) {
+          } else if (hooks->begin_end) {
             /* A dropped then-shell leaves the statement's semicolon in front of else. */
             size_t tn = strlen(trim);
             while (tn > 0 && (trim[tn - 1u] == ' ' || trim[tn - 1u] == '\t')) {
@@ -4229,32 +4442,27 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         } else {
           flush_held(&lx);
         }
-        next = classify_line(line, &lx.state, lx.hang_text, is_label_colon(&lx, index, line), profile->id);
+        if (hooks->whole_header) {
+          while (lx.nouter > 0 && lx.outer[lx.nouter - 1u].depth >= lx.state.nbraces) {
+            lx.nouter--;
+          }
+          statement = statement_tokens(&lx, here, &resumed);
+        }
+        next = classify_line(line, &lx.state, lx.hang_text, is_label_colon(&lx, index, line), hooks);
         if (ahead != (size_t)-1) {
           ahead_code = code_tokens(&lx.logical[ahead], &ahead_n);
         }
         if (after != (size_t)-1) {
           after_code = code_tokens(&lx.logical[after], &after_n);
         }
+        ahead_span = span_of(ahead_code, ahead_n);
+        has_top = lx.nstack > 0;
+        top_frame = has_top ? lx.stack[lx.nstack - 1u].kind : FK_BLOCK;
         lone_colon_next = ahead_n == 1 && tok_is(&ahead_code[0], ":")
           && ((head_text != NULL && HAS(COLON_HEADER, head_text, strlen(head_text))) || (code_n > 0 && tok_is(&code[code_n - 1u], ")"))
               || (code_n == 1 && code[0].kind == TOK_IDENT) || (head_text != NULL && (strcmp(head_text, "case") == 0 || strcmp(head_text, "default") == 0)));
         join_string = code_n > 0 && code[code_n - 1u].kind == TOK_STRING && ahead_n > 0 && ahead_code[0].kind == TOK_STRING;
-        in_enum = false;
-        kotlin_enum_member = false;
-        {
-          bool kotlin_member_line = profile->id == LANG_KOTLIN && code_n > 0 && code[0].kind == TOK_KEYWORD
-            && lx.nstack > 0 && lx.stack[lx.nstack - 1u].kind == FK_ENUM;
-          if (lx.nstack > 0 && !(next.nbraces > 0 && next.braces[next.nbraces - 1u] == BR_INIT)) {
-            FrameKind top_kind = lx.stack[lx.nstack - 1u].kind;
-            bool zig_container = profile->id == LANG_ZIG
-              && (top_kind == FK_ENUM || top_kind == FK_ERROR || top_kind == FK_STRUCT || top_kind == FK_UNION || top_kind == FK_OPAQUE);
-            in_enum = (top_kind == FK_SWITCH
-              || (profile->id != LANG_ZIG && (top_kind == FK_ENUM || top_kind == FK_ERROR))
-              || (zig_container && zig_container_line(code, code_n)))
-              && !kotlin_member_line;
-          }
-        }
+        in_enum = has_top && !(next.nbraces > 0 && next.braces[next.nbraces - 1u] == BR_INIT) && hooks->comma_body(top_frame, here);
         indented_star = ahead_n > 0 && (tok_is(&ahead_code[0], "*") || tok_is(&ahead_code[0], "&")) && ahead_code[0].col > indent;
         cont = is_open_header(&lx, index, line, next.paren) || lone_colon_next || bitfield
           || (ahead_n > 0 && HAS(CONT_START, ahead_code[0].text, ahead_code[0].len) && !tok_is(&ahead_code[0], "="))
@@ -4269,8 +4477,9 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           || attribute_continues(code, code_n, ahead_code, ahead_n)
           || attribute_suffix(ahead_code, ahead_n, after_code, after_n)
           || specifier_continues(code, code_n, ahead_code, ahead_n)
-          || (ahead_n > 0 && tok_is(&ahead_code[0], "(") && ahead_code[0].col > indent);
-        if (profile->id == LANG_PASCAL) {
+          || (ahead_n > 0 && tok_is(&ahead_code[0], "(") && ahead_code[0].col > indent)
+          || (hooks->continues != NULL && hooks->continues(here, ahead_span, statement));
+        if (hooks->begin_end) {
           style_source = pascal_cue_tokens(&lx, index, line, lx.state.paren, &style_n);
           style = pascal_style(arena, style_source, style_n);
           if (style.open && !style.delayed && style.opener == OP_NONE && style.closer == CL_END
@@ -4283,7 +4492,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           style_n = code_n;
           style.present = false;
         }
-        if (profile->id == LANG_PASCAL && !style.open && code_n > 0 && tok_is(&code[code_n - 1u], ":") && lx.nstack > 0
+        if (hooks->begin_end && !style.open && code_n > 0 && tok_is(&code[code_n - 1u], ":") && lx.nstack > 0
             && strcmp(lx.stack[lx.nstack - 1u].name, "case") == 0 && indent == lx.stack[lx.nstack - 1u].body_indent
             && ahead != (size_t)-1 && indent_of(&lx.logical[ahead]) > indent) {
           memset(&style, 0, sizeof style);
@@ -4293,16 +4502,16 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           style.closer = CL_END;
           style.present = true;
         }
-        opens = next.opens;
+        opens = next.opens && !(hooks->not_block != NULL && hooks->not_block(here, ahead_span));
         colon = opens ? COL_BRACE : COL_KEEP;
-        if (profile->id == LANG_ZIG && opens && zig_keeps_colon(code, code_n)) {
+        if (opens && hooks->keeps_colon != NULL && hooks->keeps_colon(here)) {
           colon = COL_ZLABEL;
         }
         if (do_while) {
           opens = false;
           colon = code_n > 0 && tok_is(&code[code_n - 1u], ":") ? COL_DROP : COL_KEEP;
         }
-        if (profile->id == LANG_PASCAL && style.open && style.colon == COL_BEGIN && !style.delayed && branch_ends_before_body(&lx, index)) {
+        if (hooks->begin_end && style.open && style.colon == COL_BEGIN && !style.delayed && branch_ends_before_body(&lx, index)) {
           int at = statement_start_indent(&lx, index, line);
           if (single_statement_body(&lx, index, at) && !include_only_body(&lx, index, at)) {
             style.colon = COL_DROP;
@@ -4321,15 +4530,15 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           opens = false;
           colon = COL_DROP;
         }
-        if (profile->id == LANG_KOTLIN && lx.nstack > 0 && lx.stack[lx.nstack - 1u].kind == FK_ENUM
-            && !(code_n > 0 && code[0].kind == TOK_KEYWORD) && code_n > 0 && tok_is(&code[code_n - 1u], ":") && !opens) {
+        if (!opens && hooks->force_open != NULL && hooks->force_open(here, has_top, top_frame, statement)) {
           opens = true;
           colon = COL_BRACE;
         }
-        line_hanging = opens || (profile->id == LANG_PASCAL && code_n > 0 && tok_is(&code[code_n - 1u], ">") && angles_balance(code, code_n))
-            || (profile->id == LANG_PASCAL && pascal_try_section(arena, line))
+        line_hanging = opens || (hooks->begin_end && code_n > 0 && tok_is(&code[code_n - 1u], ">") && angles_balance(code, code_n))
+            || (hooks->begin_end && pascal_try_section(arena, line))
+            || (hooks->finished != NULL && hooks->finished(here, statement, ahead_span))
           ? false
-          : next.hanging && !(profile->id == LANG_PASCAL && code_n > 0 && tok_is(&code[code_n - 1u], "^"));
+          : next.hanging && !(hooks->begin_end && code_n > 0 && tok_is(&code[code_n - 1u], "^"));
         eff = effective_paren(next.paren, next.braces, next.brace_paren, next.nbraces);
         base_term = terminator_of(line, opens, line_hanging, eff, next.bracket, in_enum, next.nbraces > 0 && next.braces[next.nbraces - 1u] == BR_INIT, next.closed_init, join_string);
         term = (strcmp(base_term, ";") == 0 && cont) ? "" : base_term;
@@ -4348,27 +4557,19 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         if (strcmp(term, ";") == 0 && ahead_n == 1 && tok_is(&ahead_code[0], ";")) {
           term = "";
         }
-        if (profile->id == LANG_KOTLIN && strcmp(term, ";") == 0 && ahead_n > 0
-            && (tok_is(&ahead_code[0], "get") || tok_is(&ahead_code[0], "set") || tok_is(&ahead_code[0], "where"))
-            && (depth0_text(code, code_n, "val") || depth0_text(code, code_n, "var") || depth0_text(code, code_n, "fun"))) {
-          term = "";
+        view.code = here;
+        view.ahead = ahead_span;
+        view.statement = statement;
+        view.indent = indent;
+        view.ahead_indent = ahead != (size_t)-1 ? indent_of(&lx.logical[ahead]) : 0;
+        view.has_top = has_top;
+        view.top = top_frame;
+        view.opens = opens;
+        view.open = strcmp(base_term, ";") == 0;
+        if (hooks->terminator != NULL) {
+          term = hooks->terminator(term, &view);
         }
-        if (profile->id == LANG_KOTLIN && strcmp(term, ";") == 0 && kotlin_annotation_only(code, code_n)) {
-          term = "";
-        }
-        if (profile->id == LANG_KOTLIN && !opens && lx.nstack > 0 && lx.stack[lx.nstack - 1u].kind == FK_ENUM
-            && !(code_n > 0 && code[0].kind == TOK_KEYWORD) && ahead != (size_t)-1 && ahead_n > 0
-            && ahead_code[0].kind == TOK_KEYWORD && indent_of(&lx.logical[ahead]) == indent) {
-          kotlin_enum_member = true;
-        }
-        if (kotlin_enum_member) {
-          if (code_n > 0 && (tok_is(&code[code_n - 1u], ";") || tok_is(&code[code_n - 1u], ","))) {
-            term = "";
-          } else if (code_n > 0) {
-            term = ";";
-          }
-        }
-        if (profile->id == LANG_PASCAL) {
+        if (hooks->begin_end) {
           size_t nw = 0;
           char **words = pascal_words(arena, code, code_n, &nw);
           const char *bare = nw == 0 ? "" : words[0];
@@ -4410,8 +4611,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           free(words);
         }
         {
-          bool zig_multi = profile->id == LANG_ZIG && strcmp(term, ";") == 0 && code_n == 1 && code[0].kind == TOK_STRING
-            && code[0].len >= 2u && code[0].text[0] == '\\' && code[0].text[1] == '\\';
+          bool zig_multi = strcmp(term, ";") == 0 && hooks->term_below != NULL && hooks->term_below(here);
           SegBuf rendered = render_line(arena, line, colon, zig_multi ? "" : term, prefix != NULL);
           OutSeg *all = NULL;
           size_t na = nprefix + rendered.len;
@@ -4429,7 +4629,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           free(all);
           free(rendered.items);
           free(prefix);
-          if (kotlin_enum_member && code_n > 0 && tok_is(&code[code_n - 1u], ",") && lx.nout > 0) {
+          if (hooks->comma_to_semi != NULL && hooks->comma_to_semi(&view) && lx.nout > 0) {
             OutLine *last = &lx.out[lx.nout - 1u];
             if (last->nsegs > 0) {
               OutSeg *seg = &last->segs[last->nsegs - 1u];
@@ -4449,7 +4649,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
             explode_into(&lx, &semi, 1, line->no);
           }
         }
-        if (profile->id == LANG_PASCAL && lx.nout > 0) {
+        if (hooks->begin_end && lx.nout > 0) {
           const char *joined = text_of_line(arena, &lx.out[lx.nout - 1u]);
           const char *wrapped = strchr(joined, ',') != NULL ? wrap_pascal_init(arena, joined) : joined;
           if (wrapped != joined) {
@@ -4473,50 +4673,33 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           FrameKind fk = FK_BLOCK;
           bool wants = false;
           size_t nw = 0;
-          char **pwords = profile->id == LANG_PASCAL ? pascal_words(arena, code, code_n, &nw) : NULL;
+          char **pwords = hooks->begin_end ? pascal_words(arena, code, code_n, &nw) : NULL;
           Frame opened;
           memset(&opened, 0, sizeof opened);
-          aggregate_info(code, code_n, &fk, &wants);
-          if (profile->id == LANG_ZIG) {
-            wants = false;
-            if (zig_inline_container(code, code_n)) {
-              fk = FK_BLOCK;
-            } else if (fk == FK_BLOCK && !zig_has_fn(code, code_n) && zig_paren_container(code, code_n, "union")) {
-              fk = FK_UNION;
-            } else if (fk == FK_BLOCK && !zig_has_fn(code, code_n) && zig_paren_container(code, code_n, "enum")) {
-              fk = FK_ENUM;
-            }
-            if (zig_switch(code, code_n)) {
-              fk = FK_SWITCH;
-            }
-          }
-          if (profile->id == LANG_KOTLIN) {
-            size_t ei;
-            int ep = 0;
-            wants = false;
-            for (ei = 0; ei < code_n; ei++) {
-              if (tok_is(&code[ei], "(")) {
-                ep++;
-              } else if (tok_is(&code[ei], ")") && ep > 0) {
-                ep--;
-              } else if (ep == 0 && code[ei].kind == TOK_KEYWORD && tok_is(&code[ei], "enum")) {
-                fk = FK_ENUM;
-                break;
-              }
-            }
-          }
-          opened.header_indent = statement_start_indent(&lx, index, line);
-          opened.body_indent = indent;
-          opened.semi_on_close = semi_on_close(style_source, style_n, profile);
-          opened.value_semi = (profile->id == LANG_ZIG && (zig_value_semi(code, code_n) || (head_text != NULL && strcmp(head_text, "else") == 0 && lx.carry_value_semi)))
-            || (profile->id == LANG_KOTLIN && kotlin_value_semi(code, code_n))
-            || (profile->id == LANG_JAVA && java_anon_value(code, code_n));
+          TokSpan header = hooks->whole_header ? statement : here;
+          FrameShape shape;
+          bool inherited = head_text != NULL && strcmp(head_text, "else") == 0 && lx.carry_value_semi;
+          aggregate_info(header.t, (size_t)header.n, &fk, &wants);
+          memset(&shape, 0, sizeof shape);
+          shape.kind = fk;
+          shape.wants_tail = wants;
+          shape.semi_on_close = hooks->whole_header ? semi_on_close(header.t, (size_t)header.n, profile) : semi_on_close(style_source, style_n, profile);
           if (head_text != NULL && strcmp(head_text, "else") == 0) {
             lx.carry_value_semi = false;
           }
-          opened.comma_child = profile->id == LANG_ZIG && lx.nstack > 0 && lx.stack[lx.nstack - 1u].kind == FK_SWITCH;
-          opened.kotlin_enum_const = profile->id == LANG_KOTLIN && lx.nstack > 0 && lx.stack[lx.nstack - 1u].kind == FK_ENUM
-            && (code_n == 0 || code[0].kind != TOK_KEYWORD);
+          if (hooks->frame != NULL) {
+            hooks->frame(header, &shape, has_top, top_frame, inherited);
+          }
+          opened.header_indent = hooks->whole_header && lx.carried.n > 0
+            ? (lx.carried_indent < indent ? lx.carried_indent : indent)
+            : statement_start_indent(&lx, index, line);
+          opened.body_indent = indent;
+          opened.semi_on_close = shape.semi_on_close;
+          opened.value_semi = shape.value_semi;
+          opened.comma_child = shape.comma_child;
+          opened.kotlin_enum_const = shape.enum_const;
+          fk = shape.kind;
+          wants = shape.wants_tail;
           opened.name = (pwords != NULL && words_has(pwords, nw, "case") && nw > 0 && strcmp(pwords[nw - 1u], "of") == 0)
             ? "case" : header_name(arena, style_source, style_n);
           opened.kind = fk;
@@ -4545,11 +4728,35 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           lx.has_pending = true;
           free(pwords);
         }
+        if (hooks->whole_header) {
+          int at = lx.carried.n > 0 && lx.carried_indent < indent ? lx.carried_indent : indent;
+          bool open_line = !opens && (line_hanging || join_string || (cont && view.open && term[0] == '\0') || eff > 0 || next.bracket > 0);
+          if (resumed && next.nbraces <= lx.outer[lx.nouter - 1u].depth) {
+            at = lx.outer[lx.nouter - 1u].indent;
+            lx.nouter--;
+          }
+          if (open_line) {
+            lx.carried_indent = at;
+            lx.carried = statement.t == here.t ? span_copy(arena, here) : statement;
+          } else {
+            lx.carried.n = 0;
+            if (!opens && next.nbraces > lx.state.nbraces && next.braces[next.nbraces - 1u] == BR_STMT && statement.n > 1) {
+              Outer saved;
+              saved.depth = lx.state.nbraces;
+              saved.tokens = statement.t == here.t ? span_copy(arena, here) : statement;
+              saved.indent = at;
+              if (lx.nouter == lx.outercap) {
+                lx.outer = grow_to(lx.outer, &lx.outercap, lx.nouter + 1u, sizeof(Outer));
+              }
+              lx.outer[lx.nouter++] = saved;
+            }
+          }
+        }
         adopt_state(&lx, &next);
         lx.hanging = line_hanging;
         lx.hang_indent = indent;
         lx.hang_text = line_hanging && code_n > 0 ? code[code_n - 1u].text : "";
-        if (profile->id == LANG_PASCAL && style_source != code) {
+        if (hooks->begin_end && style_source != code) {
           free(style_source);
         }
         free(ahead_code);
@@ -4645,6 +4852,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
   free(lx.dead_if0);
   free(lx.dead_flag);
   free(lx.held);
+  free(lx.outer);
   state_free(&lx.state);
   return result;
 }
