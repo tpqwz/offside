@@ -232,6 +232,41 @@ function lambdaTail(code: Tok[], i: number): boolean {
   return suffixOnly(code, i);
 }
 
+/** Skip `MACRO(...)` calls that follow a function declarator. */
+function skipMacroCalls(code: Tok[], i: number): number {
+  for (;;) {
+    i = skipAttrs(code, i);
+    if (!isMacro(code[i]) || text(code, i + 1) !== "(") return i;
+    const end = closeOf(code, i + 1, "(", ")");
+    if (end < 0) return i;
+    i = end + 1;
+  }
+}
+
+/** Qualifiers, then only attribute macros. */
+function macroTail(code: Tok[], i: number): boolean {
+  let saw = false;
+  while (i < code.length) {
+    i = skipAttrs(code, i);
+    if (i >= code.length) return saw;
+    const t = text(code, i);
+    if (SUFFIX.has(t)) {
+      i++;
+      if ((t === "noexcept" || t === "throw") && text(code, i) === "(") {
+        const end = closeOf(code, i, "(", ")");
+        if (end < 0) return false;
+        i = end + 1;
+      }
+      continue;
+    }
+    const next = skipMacroCalls(code, i);
+    if (next === i) return false;
+    saw = true;
+    i = next;
+  }
+  return saw;
+}
+
 /** Only qualifiers, a trailing return type, or a requires clause remain. */
 function suffixOnly(code: Tok[], i: number): boolean {
   while (i < code.length) {
@@ -316,7 +351,7 @@ function functionHeader(body: Tok[]): boolean {
         continue;
       }
     }
-    if (t === "=" || t === "{" || t === ";" || t === "return" || t === ".") return false;
+    if (t === "=" || t === "{" || t === ";" || t === "return" || t === "throw" || t === ".") return false;
     if (t === "[") {
       const end = closeOf(body, k, "[", "]");
       if (end < 0) return false;
@@ -338,8 +373,15 @@ function functionHeader(body: Tok[]): boolean {
     k++;
   }
   if (params < 0) return false;
-  const rest = params + 1;
+  // A trailing attribute macro such as `GTEST_LOCK_EXCLUDED_(mutex_)` is part of the header.
+  let rest = params + 1;
+  for (;;) {
+    const skipped = skipMacroCalls(body, rest);
+    if (skipped === rest) break;
+    rest = skipped;
+  }
   if (suffixOnly(body, rest)) return true;
+  if (macroTail(body, rest)) return true;
   // Constructor initializer list: `Foo() : x(1), y{2}`.
   let c = rest;
   while (c < body.length && (SUFFIX.has(text(body, c)) || text(body, c) === "(")) {
@@ -349,7 +391,7 @@ function functionHeader(body: Tok[]): boolean {
       c = end + 1;
     } else c++;
   }
-  if (text(body, c) === ":") return text(body, body.length - 1) === ")" || text(body, body.length - 1) === "}";
+  if (text(body, c) === ":") return [")", "}", "..."].includes(text(body, body.length - 1));
   // `int (*f(int a))(int)` and similar declarators.
   if (text(body, rest) === "(" || text(body, rest) === "[") {
     let d = rest;
@@ -378,7 +420,7 @@ function cppBraceKind(code: Tok[], index: number, hangText: string): BraceKind {
   const prev = code[index - 1];
   if (!prev) return hangText === "=" || hangText === "," || hangText === "return" ? "init" : "stmt";
   const p = prev.text;
-  if (p === "else" || p === "do" || p === "try" || p === ";" || p === "}") return "stmt";
+  if (p === "else" || p === "do" || p === "try" || p === "__try" || p === "__except" || p === "__finally" || p === ";" || p === "}") return "stmt";
   if (p === "]") {
     let depth = 0;
     for (let k = index - 1; k >= 0; k--) {
@@ -463,6 +505,17 @@ function innermost(code: Tok[]): Tok[] {
   return code;
 }
 
+/** The statement's control header closes on this line and nothing follows it. */
+function headerEnds(statement: Tok[]): boolean {
+  let i = 0;
+  if (text(statement, 0) === "else") i = 1;
+  if (!CONTROL.has(text(statement, i)) && text(statement, i) !== "catch") return false;
+  i++;
+  if (text(statement, i) === "constexpr") i++;
+  if (text(statement, i) !== "(") return false;
+  return closeOf(statement, i, "(", ")") === statement.length - 1;
+}
+
 /** `if (x)`, `else if (x)`, `else`, or `do` with no body on the same line. */
 function openControl(code: Tok[]): boolean {
   let i = 0;
@@ -475,6 +528,26 @@ function openControl(code: Tok[]): boolean {
   i++;
   if (text(code, i) === "constexpr") i++;
   return text(code, i) === "(" && closeOf(code, i, "(", ")") === code.length - 1;
+}
+
+/** A named function declarator, not a call or a template-id call. */
+function declaratorHeader(statement: Tok[]): boolean {
+  if (header(statement).shape !== "function") return false;
+  const body = headerBody(statement);
+  if (!functionHeader(body)) return false;
+  let open = -1;
+  for (let i = 0; i < body.length; i++) {
+    if (text(body, i) === "(") {
+      open = i;
+      break;
+    }
+    if (text(body, i) === "<") {
+      const end = angleClose(body, i);
+      if (end > 0) i = end;
+    }
+  }
+  const name = body[open - 1];
+  return open > 1 && name?.kind === "ident" && !isMacro(name);
 }
 
 /** A declaration-like function header, as opposed to a call. */
@@ -496,17 +569,25 @@ const SPECIFIERS = new Set([
 function typeOnly(code: Tok[]): boolean {
   let i = skipTemplates(code, skipMacros(code, 0));
   let sawSpec = false;
+  let completeType = false;
   while (i < code.length && SPECIFIERS.has(text(code, i))) {
     sawSpec = true;
+    if (TYPE_WORDS.has(text(code, i))) completeType = true;
     i++;
   }
   if (i >= code.length) return sawSpec;
   let named = false;
   let templ = false;
+  let qualified = false;
   while (i < code.length) {
     const tok = code[i]!;
     if (tok.kind === "ident" || TYPE_WORDS.has(tok.text) || tok.text === "void") {
+      // `long phase_` is a declaration: a type word followed by a name is the declarator.
+      // A name after `::` is still the type (`std::unique_ptr`).
+      if (!qualified && tok.kind === "ident" && !TYPE_WORDS.has(tok.text) && (completeType || (named && tok.kind === "ident"))) return false;
+      if (TYPE_WORDS.has(tok.text)) completeType = true;
       named = true;
+      qualified = false;
       i++;
       if (text(code, i) === "<") {
         const end = angleClose(code, i);
@@ -516,12 +597,14 @@ function typeOnly(code: Tok[]): boolean {
       }
       if (text(code, i) === "::") {
         i++;
+        qualified = true;
         continue;
       }
       break;
     }
     if (tok.text === "::") {
       i++;
+      qualified = true;
       continue;
     }
     return false;
@@ -551,17 +634,41 @@ function cppContinues(code: Tok[], ahead: Tok[], statement: Tok[]): boolean {
     if ((shape === "function" || shape === "lambda") && ahead[0]?.col === statement[0]?.col && statement.some((t) => t.kind === "keyword" || t.text === "::" || t.text === "[")) return true;
   }
   const deeper = (ahead[0]?.col ?? 0) > (statement[0]?.col ?? 0);
+  // An attribute macro with no semicolon still belongs to the declaration under it.
+  // A macro call continued from the previous line still belongs to that header.
+  // A finished declarator does not continue into the next declaration.
+  if (macroCall(code) && statement.length > code.length && !declaratorHeader(statement)) return true;
   if (next === "," || next === "&&" || next === "||" || next === "requires") return true;
+  // A trailing `&&` or `||` continues an expression. A ref-qualifier ends the declaration.
+  if (last === "||") return true;
+  if (last === "&&") {
+    const before = code.at(-2)?.text;
+    const ref = (before === ")" || before === "const" || before === "noexcept") && declaratorHeader(statement);
+    if (!ref) return true;
+  }
+  // Adjacent string literals concatenate, including a macro that expands to one.
+  // The next piece is indented under the statement; a later declaration is not.
+  if ((ahead[0]?.col ?? 0) > (statement[0]?.col ?? 0)) {
+    if (ahead[0]?.kind === "string" && (code.at(-1)?.kind === "string" || isMacro(code.at(-1)))) return true;
+    if (code.at(-1)?.kind === "string" && ahead[0] && isMacro(ahead[0])) return true;
+  }
+  // A following subscript continues the expression. `[[` starts an attribute.
+  if (next === "[" && text(ahead, 1) !== "[") return true;
+  // Clara writes `Opt(...) ["--flag"] ("help")` across lines.
+  if (next === "(" && text(code, 0) === "[" && text(code, code.length - 1) === "]") return true;
   if (next === "::" && deeper) return true;
   const below = (ahead[0]?.col ?? 0) > (code[0]?.col ?? 0);
   if (below && next !== ";" && next !== "}" && (openControl(code) || macroCall(code))) return true;
   if (SPECIFIERS.has(last) && statement.some((t) => t.text === "->") && functionHeader(headerBody(statement))) return true;
+  if (last === ")" && deeper && next !== ";" && next !== "{" && next !== "else" && (headerEnds(statement) || headerEnds(code) || code.some((tok) => tok.text === "("))) return true;
   if (last === ")" && (next === "noexcept" || next === "override" || next === "final" || next === "mutable")) {
     return functionHeader(headerBody(statement));
   }
   if (last === ")" && (next === "const" || next === "volatile") && (ahead.length <= 2 || text(ahead, 1) === "->" || text(ahead, 1) === "noexcept" || text(ahead, 1) === "override" || text(ahead, 1) === ":")) {
     return functionHeader(headerBody(statement));
   }
+  // A function header continues onto a trailing macro such as `GTEST_LOCK_EXCLUDED_(...)`.
+  if ((last === ")" || SUFFIX.has(last)) && ahead[0] && isMacro(ahead[0]) && text(ahead, 1) === "(" && declaratorHeader(statement) && ((ahead[0].col ?? 0) > (statement[0]?.col ?? 0) || ahead.at(-1)?.text === ":")) return true;
   if (last === ")" && next === "try" && text(ahead, 1) === ":" && ahead.length > 2 && declares(statement) && functionHeader(headerBody(statement))) return true;
   if (code.length === 2 && text(code, 0) === "extern" && code[1]?.kind === "string") return true;
   if (last === "operator") return true;
@@ -569,14 +676,31 @@ function cppContinues(code: Tok[], ahead: Tok[], statement: Tok[]): boolean {
   const body = headerBody(statement);
   const type = text(body, 0) === "typedef" ? body.slice(1) : statement;
   if ((ahead[0]?.kind === "ident" || next === "operator" || next === "~") && !wholeDecl(statement) && typeOnly(type)) return true;
+  // `GTEST_API_ ElementMatcherPairs` is still only a type.
+  let lead = 0;
+  while (lead < statement.length && isMacro(statement[lead])) lead++;
+  const typed = statement.slice(lead);
+  if (lead > 0 && (ahead[0]?.kind === "ident" || next === "operator") && (typeOnly(typed) || (typed.length === 1 && typed[0]?.kind === "ident" && (text(ahead, 1) === "(" || text(ahead, 1) === ";")))) return true;
   // A bare type name on its own line, followed by a declarator.
-  if (body.length === 1 && code.length === 1 && body[0]?.kind === "ident" && ahead[0]?.kind === "ident" && (text(ahead, 1) === "(" || text(ahead, 1) === "::" || text(ahead, 1) === "=" || text(ahead, 1) === "<")) return true;
+  if (body.length === 1 && code.length === 1 && body[0]?.kind === "ident" && ahead[0]?.kind === "ident" && (text(ahead, 1) === "(" || text(ahead, 1) === "::" || text(ahead, 1) === "=" || text(ahead, 1) === "<" || text(ahead, 1) === ";" || text(ahead, 1) === "[" || ahead.length === 1)) return true;
   return false;
 }
 
 function cppFinished(code: Tok[], statement: Tok[], ahead: Tok[]): boolean {
   const last = code.at(-1);
   if (!last) return false;
+  if (last.text === "||" || last.text === ",") return false;
+  if (last.text === "&&") {
+    // `writeObject() &&` is a ref-qualifier. `) &&` in an expression continues,
+    // even when the next line is not indented further.
+    const body = headerBody(statement);
+    const open = body.findIndex((tok) => tok.text === "(");
+    const named = open > 1 && functionHeader(body);
+    if (!named) return false;
+    const next = ahead[0];
+    if (next && next.text !== "{" && next.text !== ":" && next.text !== ";" && next.col > (code[0]?.col ?? 0)) return false;
+    return true;
+  }
   if (last.text === ":" && !cppOpens(code, false)) return true;
   if (last.text === "...") return true;
   if (last.text === "*" || last.text === "&" || last.text === "&&") {
@@ -591,7 +715,7 @@ function cppFinished(code: Tok[], statement: Tok[], ahead: Tok[]): boolean {
       const name = body[open - 1];
       if (open > 0 && name?.kind === "ident" && !isMacro(name) && (open > 1 || /^[A-Z]/.test(name.text)) && functionHeader(body)) return true;
     }
-    if (text(statement, 0) === "using" || text(statement, 0) === "typedef" || statement.some((t) => t.text === "->")) return true;
+    if (last.text !== "&&" && (text(statement, 0) === "using" || text(statement, 0) === "typedef" || statement.some((t) => t.text === "->"))) return true;
   }
   if (code.at(-2)?.text === "operator" && last.kind === "punct") return true;
   if (last.text === ">" || last.text === ">>") {
@@ -662,6 +786,11 @@ function statementStart(view: HostView, index: number): number {
       if (open < 0) break;
       const lead = text(code, open - 1);
       if (t === ")" && k + 1 < index && (CONTROL.has(lead) || (lead === "constexpr" && text(code, open - 2) === "if"))) break;
+      // A macro call with no semicolon still ends its statement.
+      if (t === ")" && k + 1 < index && macroCall(code.slice(open - 1, k + 1))) {
+        const after = text(code, k + 1);
+        if (after !== "(" && after !== "[" && after !== "." && after !== "->" && after !== "::" && after !== "," && after !== "{") break;
+      }
       k = open - 1;
       continue;
     }
@@ -716,13 +845,22 @@ function cppBrace(view: HostView, index: number): BraceRole {
     const lead = text(body, at - 1);
     return after === ";" && (lead === "=" || lead === "return") ? "colon" : "keep";
   }
-  if (h.shape === "aggregate") return after === ";" ? "colon" : "keep";
-  if (h.shape === "namespace" || h.shape === "linkage") return "colon";
+  if (h.shape === "aggregate") {
+    if (after !== ";") return "keep";
+    // A directive between the header and `{` is not part of the header.
+    if (prev && view.directiveBetween?.(prev.end, code[index]!.start)) return "keep";
+    return "colon";
+  }
+  if (h.shape === "namespace" || h.shape === "linkage") {
+    if (prev && view.directiveBetween?.(prev.end, code[index]!.start)) return "keep";
+    return "colon";
+  }
   if (h.shape === "function") {
     // `Foo() : x(1) {` is the body; `Foo() : x{1}, y(2) {` keeps `x{1}` as an initializer.
     if (after === "," || after === "{") return "init";
     // `BENCHMARK("x") { ... };` needs its semicolon, so it stays braced.
     if (after === ";" && macroCall(head)) return "keep";
+    if (prev && view.directiveBetween?.(prev.end, code[index]!.start)) return "keep";
     return "colon";
   }
   if (h.shape === "control") return "colon";
@@ -779,6 +917,7 @@ export const CPP_HOOKS: Hooks = {
           const head = innermost(statement.slice(0, open));
           const shape = header(head).shape;
           if (shape === "control" || shape === "namespace" || shape === "linkage") return "";
+          if (head.some((tok) => tok.text === "__try" || tok.text === "__except" || tok.text === "__finally")) return "";
           if (shape === "function") {
             const call = head[0]?.kind === "ident" && text(head, 1) === "(" && !/^[A-Z~]/.test(text(head, 0));
             const end = call ? closeOf(head, 1, "(", ")") : -1;
@@ -793,12 +932,21 @@ export const CPP_HOOKS: Hooks = {
         const lead = ahead[0];
         if (lead && (lead.kind === "ident" || lead.kind === "keyword") && next !== "else" && next !== "while" && text(code, 0) !== "else" && !code.some((t) => t.text === "(") && !isTypeTail(statement)) return ";";
       }
+      // A braced initializer keeps a missing trailing comma.
+      if (term === "," && text(ahead, 0) === "}") return "";
       // `struct Impl` on its own line is a forward declaration.
       if (term === "" && line.open && code.length === 2 && AGGREGATE.has(text(code, 0)) && code[1]?.kind === "ident" && ahead[0]?.text !== "{" && ahead[0]?.text !== ":" && ahead.length > 0) {
         return ";";
       }
       // `[[nodiscard]]` on the next line starts a new declaration.
       if (term === "" && line.open && text(ahead, 0) === "[" && text(ahead, 1) === "[" && skipAttrs(code, 0) < code.length && !templateOnly(code) && !macroOnly(code)) return ";";
+      // A continued subscript starts with `[`, which the shared rules read as an attribute and leave open.
+      if (term === "" && line.open && statement.length > code.length && text(code, 0) === "[" && text(code, 1) !== "[" && closeOf(code, 0, "[", "]") === code.length - 1 && ahead.length > 0 && !cppContinues(code, ahead, statement)) return ";";
+      // `Type() {}` is a constructor. The shared closer keeps the braces, and the semicolon is not part of the definition.
+      if (term === ";" && code.at(-1)?.text === "}" && code.some((tok) => tok.text === "{")) {
+        const open = braceOpen(statement);
+        if (open > 0 && header(statement.slice(0, open)).shape === "function") return "";
+      }
       return term;
     },
     wholeHeader: true,
@@ -827,8 +975,18 @@ export const CPP_HOOKS: Hooks = {
       return declares(before) && functionHeader(headerBody(before));
     },
     lineBreak(view, index, start) {
-      // A kept block with no semicolon after it ends its statement.
       const code = view.code;
+      // A finished statement on the previous line, including a macro call with no semicolon.
+      if (index > start && code[index] && code[index - 1] && code[index]!.line > code[index - 1]!.line) {
+        const next = text(code, index);
+        // `[[attribute]]` on the next line starts a new declaration. A single `[` can still be a subscript.
+        const attribute = next === "[" && text(code, index + 1) === "[";
+        if (attribute || (next !== "(" && next !== "[" && next !== "{" && next !== "." && next !== "->" && next !== "::" && next !== "," && next !== ";" && next !== ")" && next !== "]")) {
+          const head = code.slice(start, index);
+          if (macroCall(head) || (head.length === 1 && isMacro(head[0]))) return true;
+        }
+      }
+      // A kept block with no semicolon after it ends its statement.
       if (text(code, index - 1) !== "}") return false;
       const t = text(code, index);
       if (t === ";" || t === "," || t === ")" || t === "." || t === "->" || t === "(" || t === "[" || t === "{" || t === "else" || t === "catch") return false;
@@ -848,6 +1006,8 @@ export const CPP_HOOKS: Hooks = {
       if (prev.text === "}") {
         const open = view.matchBack(index - 1, "}", "{");
         if (open > 0 && macroCall(code.slice(statementStart(view, open), open))) return true;
+        // A kept class body still ends with `};`.
+        if (open >= 0 && header(code.slice(statementStart(view, open), open)).shape === "aggregate") return true;
       }
       const next = code[index + 1];
       if (!next || next.text === "}") return false;
@@ -863,6 +1023,9 @@ export const CPP_HOOKS: Hooks = {
       return cppContinues(line, ahead, statement);
     },
     keepStrings: true,
+    bareBody: true,
+    keepEmpty: true,
+    openMark: "/*offside:open*/",
     statement: moveColon,
     flatStatement: (raw) => /^\s*(template\s*<|export\s+template|extern\s+"|\[\[|_*[A-Z][A-Z0-9]*_[A-Z0-9_]*[ \t]*\n)/.test(raw),
   },

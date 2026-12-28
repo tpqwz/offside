@@ -45,6 +45,7 @@ export function toSpaced(source: string, lang: LangId): { code: string; notes: L
 class Converter implements HostView {
   readonly source: string;
   readonly hooks: SpacedHooks;
+  readonly lang: LangId;
   readonly code: Tok[];
   readonly notes: LayoutNote[];
   readonly tokens: Tok[];
@@ -55,6 +56,7 @@ class Converter implements HostView {
   constructor(source: string, profile: Profile) {
     this.source = source;
     this.hooks = profile.hooks.spaced;
+    this.lang = profile.id;
     const lexed = lex(source, profile);
     this.notes = lexed.notes;
     this.tokens = lexed.tokens;
@@ -125,7 +127,7 @@ class Converter implements HostView {
     if (tok.text === "finally") return this.parseFinally(i);
     if (tok.text === ";") {
       const prev = this.code[i - 1];
-      if (prev && this.hasDirectiveBetween(prev.end, tok.start)) {
+      if (this.hooks.keepEmpty || (prev && this.hasDirectiveBetween(prev.end, tok.start))) {
         return { node: { type: "text", text: ";" }, next: i + 1, end: tok.end };
       }
       return { node: { type: "text", text: "" }, next: i + 1, end: this.offsetAfter(i + 1) };
@@ -233,6 +235,7 @@ class Converter implements HostView {
       const text = this.source.slice(this.code[i]!.start, this.offsetAfter(stmt.next)).replace(/[ \t]+$/gm, "");
       return { node: { type: "text", text }, next: stmt.next, end: stmt.end };
     }
+    if (this.hooks.bareBody && nextTok?.text !== "{") return this.bareControl(i, close);
     const body = this.parseBody(close + 1);
     const node = this.headed(header, "inline", body);
     const elseAt = this.code[body.next];
@@ -245,8 +248,28 @@ class Converter implements HostView {
     return { node: { type: "group", nodes }, next: other.next, end: other.end };
   }
 
+  /** Keep an unbraced control statement, and an `else` that follows it, in host form. */
+  bareControl(i: number, close: number): Parsed {
+    let next = close + 1;
+    if (this.code[next]?.text === ";") next++;
+    else if (next < this.code.length) next = this.parseStmt(next).next;
+    if (this.code[i]?.text === "if" && this.code[next]?.text === "else" && !this.spanCovering(this.code[next]!.start)) {
+      next = this.parseElse(next).next;
+    }
+    const text = this.source.slice(this.code[i]!.start, this.offsetAfter(next)).replace(/[ \t]+$/gm, "");
+    return { node: { type: "text", text }, next, end: this.offsetAfter(next) };
+  }
+
   parseElse(i: number): Parsed {
     const next = this.code[i + 1];
+    if (this.hooks.bareBody && next?.text !== "{") {
+      let end = i + 1;
+      if (next?.text === "if") end = this.parseControl(i + 1).next;
+      else if (next?.text === ";") end = i + 2;
+      else if (next) end = this.parseStmt(i + 1).next;
+      const text = this.source.slice(this.code[i]!.start, this.offsetAfter(end)).replace(/[ \t]+$/gm, "");
+      return { node: { type: "text", text }, next: end, end: this.offsetAfter(end) };
+    }
     const between = next ? this.pullTrivia(next.start) : [];
     const split = between.some((node) => node.type === "raw");
     if (next?.text === "if") {
@@ -275,6 +298,21 @@ class Converter implements HostView {
   }
 
   parseDo(i: number): Parsed {
+    if (this.hooks.bareBody && this.code[i + 1]?.text !== "{") {
+      let next = i + 1;
+      if (this.code[next]?.text === ";") next++;
+      else if (next < this.code.length) next = this.parseStmt(next).next;
+      if (this.code[next]?.text === "while") {
+        const open = this.findParen(next);
+        const close = open < 0 ? -1 : this.match(open, "(", ")");
+        if (close >= 0) {
+          next = close + 1;
+          if (this.code[next]?.text === ";") next++;
+        }
+      }
+      const text = this.source.slice(this.code[i]!.start, this.offsetAfter(next)).replace(/[ \t]+$/gm, "");
+      return { node: { type: "text", text }, next, end: this.offsetAfter(next) };
+    }
     const body = this.parseBody(i + 1);
     let next = body.next;
     let follow = "";
@@ -324,7 +362,10 @@ class Converter implements HostView {
 
   parseBody(i: number): { nodes: Node[]; lead: Node[]; next: number; end: number } {
     if (i >= this.code.length) return { nodes: [], lead: [], next: i, end: this.mark };
-    if (this.code[i]?.text === ";") return { nodes: [], lead: [], next: i + 1, end: this.offsetAfter(i + 1) };
+    if (this.code[i]?.text === ";") {
+      const nodes: Node[] = this.hooks.keepEmpty ? [{ type: "text", text: ";" }] : [];
+      return { nodes, lead: [], next: i + 1, end: this.offsetAfter(i + 1) };
+    }
     if (this.code[i]?.text === "{") {
       const lead = this.leadIn(i);
       const inner = this.parseSeq(i + 1, true);
@@ -488,8 +529,21 @@ class Converter implements HostView {
     }
 
     pushText(j - 1);
+    this.markOpen(items);
     const node = this.mixNodes(items);
     return { node: node.length === 1 ? node[0]! : { type: "group", nodes: node }, next: j, end: this.offsetAfter(j) };
+  }
+
+  /** The host statement ended without `;`, so the forward pass must not invent one. */
+  markOpen(items: Mix[]): void {
+    const mark = this.hooks.openMark;
+    if (!mark) return;
+    const last = items[items.length - 1];
+    if (last && last.kind === "text") {
+      const cut = last.text.search(/\/\//);
+      if (cut >= 0) last.text = `${last.text.slice(0, cut).replace(/\s+$/, "")} ${mark} ${last.text.slice(cut)}`;
+      else last.text = `${last.text.replace(/\s+$/, "")} ${mark}`;
+    } else items.push({ kind: "text", text: mark });
   }
 
   finishColon(start: number, brace: number): Parsed {
@@ -499,8 +553,9 @@ class Converter implements HostView {
       return { node: { type: "text", text: this.stripSemis(start, brace) }, next: brace + 1, end: this.offsetAfter(brace + 1) };
     }
     const headerRaw = this.headerText(start, brace);
-    const header = this.hooks.header ? this.hooks.header(headerRaw) : headerRaw;
+    let header = this.hooks.header ? this.hooks.header(headerRaw) : headerRaw;
     const isEnum = this.hooks.enumBody ? this.hooks.enumBody(this, start, brace) : this.hasKeyword(start, brace, "enum");
+    if (isEnum && this.hooks.openMark && this.code[close - 1]?.text !== ",") header = `${header.replace(/\s+$/, "")} /*offside:comma*/`;
     const lead = this.leadIn(brace);
     let body: Node[] = [];
     const list = isEnum && this.listBody(brace, close);
@@ -521,6 +576,12 @@ class Converter implements HostView {
       }
     } else if (aggregate && this.code[next]?.text === ";") {
       next++;
+    }
+    // An empty `{}` has no indented line, so layout would close it after the outer block.
+    if (this.hooks.keepEmpty && !isEnum && body.every((node) => node.type === "comment")) {
+      const semi = aggregate && this.code[close + 1]?.text === ";" ? close + 1 : close;
+      const braces = this.source.slice(this.code[brace]!.start, this.code[semi]!.end);
+      return { node: { type: "text", text: `${header.replace(/\s+$/, "")} ${braces}` }, next, end: this.offsetAfter(next) };
     }
     const where = this.colonWhere(brace, header);
     let node: Node = { type: "colon", header, where, body };
@@ -627,7 +688,7 @@ class Converter implements HostView {
       case "comment":
         return reindent(node.text, indent);
       case "text":
-        return reindent(node.text, indent, "min", node.nest === true && !this.hooks.flatStatement?.(node.text));
+        return reindent(node.text, indent, "min", node.nest === true && !this.hooks.flatStatement?.(node.text), this.lang === "cpp");
       case "group":
         return node.nodes.flatMap((child) => this.render(child, indent));
       case "keep":
@@ -1049,6 +1110,10 @@ class Converter implements HostView {
     return -1;
   }
 
+  directiveBetween(from: number, to: number): boolean {
+    return this.hasDirectiveBetween(from, to);
+  }
+
   matchBack(close: number, right: string, left: string): number {
     let depth = 0;
     for (let k = close; k >= 0; k--) {
@@ -1196,7 +1261,7 @@ function isEmpty(node: Node): boolean {
   return node.type === "text" && node.text.trim() === "";
 }
 
-function reindent(text: string, indent: number, anchor: "min" | "first" = "min", nest = false): string[] {
+function reindent(text: string, indent: number, anchor: "min" | "first" = "min", nest = false, keepRelative = false): string[] {
   const cleaned = text.replace(/\t/g, "    ").replace(/[ \t]+$/g, "").replace(/^\n+/, "").replace(/\s+$/g, "");
   if (!cleaned.trim()) return [];
   const lines = cleaned.split("\n");
@@ -1230,7 +1295,10 @@ function reindent(text: string, indent: number, anchor: "min" | "first" = "min",
     // A continuation sliced from the host already includes its absolute column.
     // Adding the block indent on top of that column walks the line right on every trip.
     const sum = indent + step + extra;
-    const total = nest && seen > 0 && base === 0 && width > 0 ? Math.max(indent + step, width) : sum;
+    // Absolute columns are already >= the block indent. A smaller width is a
+    // relative indent, and dropping it flattens the block when the header is wide.
+    const floor = keepRelative ? width >= indent : width > 0;
+    const total = nest && seen > 0 && base === 0 && floor ? Math.max(indent + step, width) : sum;
     seen++;
     return `${" ".repeat(total)}${line.trimStart()}`;
   });

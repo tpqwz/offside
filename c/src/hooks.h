@@ -91,6 +91,7 @@ typedef struct HostView {
   int (*match_back)(void *ctx, int close, const char *right, const char *left);
   bool (*has_keyword)(void *ctx, int from, int to, const char *word);
   bool (*has_aggregate)(void *ctx, int from, int brace);
+  bool (*directive_between)(void *ctx, size_t from, size_t to);
 } HostView;
 
 typedef struct SpacedHooks {
@@ -116,6 +117,9 @@ typedef struct SpacedHooks {
   bool keep_strings;
   const char *(*statement)(Arena *arena, const char *text, size_t n, size_t *out_n);
   bool (*flat_statement)(const char *text, size_t n);
+  bool bare_body;
+  bool keep_empty;
+  const char *open_mark;
 } SpacedHooks;
 
 typedef struct Hooks {

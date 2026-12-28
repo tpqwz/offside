@@ -158,6 +158,8 @@ interface Frame {
   keepOpen: boolean;
   /** Set when a Pascal try has already taken except or finally. */
   arm: string;
+  /** The host enum had no trailing comma. */
+  exactComma: boolean;
   /** Unclosed `{$if...}` emitted before a delayed `begin`. */
   condDepth: number;
   /** Unclosed `{$if...}` emitted inside this frame's body. Their `{$endif}` stays before `end`. */
@@ -552,7 +554,7 @@ function renderLine(
     const tok = code[n];
     if (!tok) continue;
     // A declaration the host left unterminated. Drop the mark; do not invent a semicolon.
-    if (tok.kind === "comment" && tok.text.replace(/\s+/g, "") === "{offside:open}") continue;
+    if (tok.kind === "comment" && /^(?:\{offside:open\}|\/\*offside:open\*\/|\/\*offside:comma\*\/)$/.test(tok.text.replace(/\s+/g, ""))) continue;
     push(line.gaps[n] ?? "", false);
     const colonHere = n === lastCode && tok.text === ":";
     if (colonHere && colon === "brace") {
@@ -1098,6 +1100,9 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
 
   const stack: Frame[] = [];
   let pending: Frame | null = null;
+  // Braced `enum {` bodies are not colon frames, so remember them for comma layout.
+  const enumBraces: boolean[] = [];
+  let pendingEnum = false;
   let state: LayoutState = { ternary: 0, paren: 0, bracket: 0, braces: [], braceParen: [] };
   const popStack = (): void => {
     const frame = stack.pop();
@@ -2064,7 +2069,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         headText === "default");
     const joinString = code.at(-1)?.kind === "string" && aheadCode[0]?.kind === "string";
     const topKind = stack.at(-1)?.kind;
-    const inEnum = hooks.commaBody(topKind, code) && next.braces.at(-1) !== "init";
+    const inEnum = (hooks.commaBody(topKind, code) || (lang === "cpp" && enumBraces.at(-1) === true)) && next.braces.at(-1) !== "init";
     const indentedStar =
       (aheadCode[0]?.text === "*" || aheadCode[0]?.text === "&") && (aheadCode[0]?.col ?? 0) > indentOf(line);
     const cont =
@@ -2182,6 +2187,8 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     if (term === ";" && aheadCode.length === 1 && aheadCode[0]?.text === ";") term = "";
     const view: LineView = { code, ahead: aheadCode, indent: indentOf(line), aheadIndent: ahead ? indentOf(ahead) : 0, top: topKind, opens, open: base === ";", statement: statementTokens(line) };
     if (hooks.terminator) term = hooks.terminator(term, view);
+    if (line.tokens.some((tok) => tok.kind === "comment" && tok.text.replace(/\s+/g, "") === "/*offside:open*/")) term = "";
+    if (term === "," && stack.at(-1)?.exactComma && (!ahead || indentOf(ahead) <= stack.at(-1)!.headerIndent)) term = "";
     if (hooks.beginEnd) {
       if (stack.at(-1)?.asm) term = "";
       const words = pascalWords(code);
@@ -2272,6 +2279,7 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
         asm: style?.asm ?? false,
         keepOpen: style?.keepOpen ?? false,
         arm: "",
+        exactComma: line.tokens.some((tok) => tok.kind === "comment" && tok.text.replace(/\s+/g, "") === "/*offside:comma*/"),
         condDepth: 0,
         bodyCond: 0,
         skipShell: false,
@@ -2318,6 +2326,18 @@ export function layoutSource(source: string, lang: LangId): LayoutResult {
     hanging = lineHanging;
     hangIndent = indentOf(line);
     hangText = hanging ? (code.at(-1)?.text ?? "") : "";
+    if (lang === "cpp") {
+      let prev = "";
+      for (const tok of code) {
+        if (tok.text === "enum" && tok.kind === "keyword" && prev !== "(" && prev !== "," && prev !== "<") pendingEnum = true;
+        else if (tok.text === "{") {
+          enumBraces.push(pendingEnum || enumBraces.at(-1) === true);
+          pendingEnum = false;
+        } else if (tok.text === "}" && enumBraces.length > 0) enumBraces.pop();
+        else if (tok.text === ";" || tok.text === ")") pendingEnum = false;
+        prev = tok.text;
+      }
+    }
   }
 
   while (held.length > 0 && lineKind(held[held.length - 1]!) === "blank") held.pop();

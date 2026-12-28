@@ -55,6 +55,8 @@ typedef struct Frame {
   bool kotlin_enum_const;
   /* A JavaScript method inside an object literal. Its body is not another field. */
   bool hides_init;
+  /* The host enum had no trailing comma. */
+  bool exact_comma;
 } Frame;
 
 typedef struct LayoutState {
@@ -141,6 +143,10 @@ typedef struct Layout {
   Outer *outer;
   size_t nouter;
   size_t outercap;
+  bool *enum_braces;
+  size_t enum_brace_n;
+  size_t enum_brace_cap;
+  bool pending_enum;
 } Layout;
 
 static const char *const HANGING[] = {
@@ -1340,8 +1346,22 @@ static bool ends_space(const char *text) {
   return n > 0 && rt_is_space(text[n - 1u]);
 }
 
+static bool comment_is(const Tok *tok, const char *text) {
+  return tok != NULL && tok->kind == TOK_COMMENT && tok->text != NULL && strcmp(tok->text, text) == 0;
+}
+
 static bool offside_open_comment(const Tok *tok) {
-  return tok != NULL && tok->kind == TOK_COMMENT && tok->text != NULL && strcmp(tok->text, "{offside:open}") == 0;
+  return comment_is(tok, "{offside:open}") || comment_is(tok, "/*offside:open*/") || comment_is(tok, "/*offside:comma*/");
+}
+
+static bool line_offside_comma(const LogicalLine *line) {
+  size_t i;
+  for (i = 0; i < line->ntokens; i++) {
+    if (comment_is(&line->tokens[i], "/*offside:comma*/")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static bool line_offside_open(const LogicalLine *line) {
@@ -4462,7 +4482,8 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           && ((head_text != NULL && HAS(COLON_HEADER, head_text, strlen(head_text))) || (code_n > 0 && tok_is(&code[code_n - 1u], ")"))
               || (code_n == 1 && code[0].kind == TOK_IDENT) || (head_text != NULL && (strcmp(head_text, "case") == 0 || strcmp(head_text, "default") == 0)));
         join_string = code_n > 0 && code[code_n - 1u].kind == TOK_STRING && ahead_n > 0 && ahead_code[0].kind == TOK_STRING;
-        in_enum = has_top && !(next.nbraces > 0 && next.braces[next.nbraces - 1u] == BR_INIT) && hooks->comma_body(top_frame, here);
+        in_enum = !(next.nbraces > 0 && next.braces[next.nbraces - 1u] == BR_INIT)
+          && ((has_top && hooks->comma_body(top_frame, here)) || (lang == LANG_CPP && lx.enum_brace_n > 0 && lx.enum_braces[lx.enum_brace_n - 1u]));
         indented_star = ahead_n > 0 && (tok_is(&ahead_code[0], "*") || tok_is(&ahead_code[0], "&")) && ahead_code[0].col > indent;
         cont = is_open_header(&lx, index, line, next.paren) || lone_colon_next || bitfield
           || (ahead_n > 0 && HAS(CONT_START, ahead_code[0].text, ahead_code[0].len) && !tok_is(&ahead_code[0], "="))
@@ -4568,6 +4589,13 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         view.open = strcmp(base_term, ";") == 0;
         if (hooks->terminator != NULL) {
           term = hooks->terminator(term, &view);
+        }
+        if (line_offside_open(line)) {
+          term = "";
+        }
+        if (strcmp(term, ",") == 0 && lx.nstack > 0 && lx.stack[lx.nstack - 1u].exact_comma
+            && (ahead == (size_t)-1 || indent_of(&lx.logical[ahead]) <= lx.stack[lx.nstack - 1u].header_indent)) {
+          term = "";
         }
         if (hooks->begin_end) {
           size_t nw = 0;
@@ -4698,6 +4726,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
           opened.value_semi = shape.value_semi;
           opened.comma_child = shape.comma_child;
           opened.kotlin_enum_const = shape.enum_const;
+          opened.exact_comma = line_offside_comma(line);
           fk = shape.kind;
           wants = shape.wants_tail;
           opened.name = (pwords != NULL && words_has(pwords, nw, "case") && nw > 0 && strcmp(pwords[nw - 1u], "of") == 0)
@@ -4756,6 +4785,26 @@ Result layout_source(const char *source, size_t len, LangId lang) {
         lx.hanging = line_hanging;
         lx.hang_indent = indent;
         lx.hang_text = line_hanging && code_n > 0 ? code[code_n - 1u].text : "";
+        if (lang == LANG_CPP) {
+          size_t ti;
+          const char *prev = "";
+          for (ti = 0; ti < code_n; ti++) {
+            if (code[ti].kind == TOK_KEYWORD && tok_is(&code[ti], "enum") && strcmp(prev, "(") != 0 && strcmp(prev, ",") != 0 && strcmp(prev, "<") != 0) {
+              lx.pending_enum = true;
+            } else if (tok_is(&code[ti], "{")) {
+              if (lx.enum_brace_n == lx.enum_brace_cap) {
+                lx.enum_braces = grow_to(lx.enum_braces, &lx.enum_brace_cap, lx.enum_brace_n + 1u, sizeof(bool));
+              }
+              lx.enum_braces[lx.enum_brace_n++] = lx.pending_enum || (lx.enum_brace_n > 0 && lx.enum_braces[lx.enum_brace_n - 1u]);
+              lx.pending_enum = false;
+            } else if (tok_is(&code[ti], "}") && lx.enum_brace_n > 0) {
+              lx.enum_brace_n--;
+            } else if (tok_is(&code[ti], ";") || tok_is(&code[ti], ")")) {
+              lx.pending_enum = false;
+            }
+            prev = code[ti].text;
+          }
+        }
         if (hooks->begin_end && style_source != code) {
           free(style_source);
         }
@@ -4853,6 +4902,7 @@ Result layout_source(const char *source, size_t len, LangId lang) {
   free(lx.dead_flag);
   free(lx.held);
   free(lx.outer);
+  free(lx.enum_braces);
   state_free(&lx.state);
   return result;
 }

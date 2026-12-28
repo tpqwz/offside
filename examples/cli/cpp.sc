@@ -320,6 +320,41 @@ static int lambda_at(TokSpan code):
         i = end
     return -1
 
+static int skip_macro_calls(TokSpan code, int i):
+    for (;;):
+        int end
+        i = skip_attrs(code, i)
+        if (!is_macro(span_at(code, i)) || !IS(code, i + 1, "(")):
+            return i
+        end = close_of(code, i + 1, "(", ")")
+        if (end < 0):
+            return i
+        i = end + 1
+
+static bool macro_tail(TokSpan code, int i):
+    bool saw = false
+    while (i < code.n):
+        int next
+        bool calls
+        i = skip_attrs(code, i)
+        if (i >= code.n):
+            return saw
+        if (IN(code, i, SUFFIX)):
+            calls = IS(code, i, "noexcept") || IS(code, i, "throw")
+            i++
+            if (calls && IS(code, i, "(")):
+                int end = close_of(code, i, "(", ")")
+                if (end < 0):
+                    return false
+                i = end + 1
+            continue
+        next = skip_macro_calls(code, i)
+        if (next == i):
+            return false
+        saw = true
+        i = next
+    return saw
+
 static bool function_header(TokSpan body):
     int k = 0
     int params = -1
@@ -340,7 +375,7 @@ static bool function_header(TokSpan body):
             if (end > 0):
                 k = end + 1
                 continue
-        if (IS(body, k, "=") || IS(body, k, "{") || IS(body, k, ";") || IS(body, k, "return") || IS(body, k, ".")):
+        if (IS(body, k, "=") || IS(body, k, "{") || IS(body, k, ";") || IS(body, k, "return") || IS(body, k, "throw") || IS(body, k, ".")):
             return false
         if (IS(body, k, "[")):
             int end = close_of(body, k, "[", "]")
@@ -361,7 +396,14 @@ static bool function_header(TokSpan body):
     if (params < 0):
         return false
     rest = params + 1
+    for (;;):
+        int skipped = skip_macro_calls(body, rest)
+        if (skipped == rest):
+            break
+        rest = skipped
     if (suffix_only(body, rest)):
+        return true
+    if (macro_tail(body, rest)):
         return true
     c = rest
     while (c < body.n && (IN(body, c, SUFFIX) || IS(body, c, "("))):
@@ -373,7 +415,7 @@ static bool function_header(TokSpan body):
         else:
             c++
     if (IS(body, c, ":")):
-        return IS(body, body.n - 1, ")") || IS(body, body.n - 1, "}")
+        return IS(body, body.n - 1, ")") || IS(body, body.n - 1, "}") || IS(body, body.n - 1, "...")
     if (IS(body, rest, "(") || IS(body, rest, "[")):
         int d = rest
         while (IS(body, d, "(") || IS(body, d, "[")):
@@ -458,7 +500,7 @@ static BraceKind cpp_brace_kind(TokSpan code, int index, const char *hang):
     int k
     if (index <= 0):
         return hang != NULL && (strcmp(hang, "=") == 0 || strcmp(hang, ",") == 0 || strcmp(hang, "return") == 0) ? BR_INIT : BR_STMT
-    if (IS(code, p, "else") || IS(code, p, "do") || IS(code, p, "try") || IS(code, p, ";") || IS(code, p, "}")):
+    if (IS(code, p, "else") || IS(code, p, "do") || IS(code, p, "try") || IS(code, p, "__try") || IS(code, p, "__except") || IS(code, p, "__finally") || IS(code, p, ";") || IS(code, p, "}")):
         return BR_STMT
     if (IS(code, p, "]")):
         int depth = 0
@@ -575,16 +617,26 @@ static bool declares(TokSpan statement):
 static bool type_only(TokSpan code):
     int i = skip_templates(code, skip_macros(code, 0))
     bool saw_spec = false
+    bool complete_type = false
     bool named = false
     bool templ = false
+    bool qualified = false
     while (i < code.n && IN(code, i, SPECIFIERS)):
         saw_spec = true
+        if (IN(code, i, TYPE_WORDS)):
+            complete_type = true
         i++
     if (i >= code.n):
         return saw_spec
     while (i < code.n):
+        const Tok *tok = span_at(code, i)
         if (kind_is(code, i, TOK_IDENT) || IN(code, i, TYPE_WORDS) || IS(code, i, "void")):
+            if (!qualified && tok != NULL && tok->kind == TOK_IDENT && !IN(code, i, TYPE_WORDS) && (complete_type || (named && tok->kind == TOK_IDENT))):
+                return false
+            if (IN(code, i, TYPE_WORDS)):
+                complete_type = true
             named = true
+            qualified = false
             i++
             if (IS(code, i, "<")):
                 int end = angle_close(code, i)
@@ -594,10 +646,12 @@ static bool type_only(TokSpan code):
                 i = end + 1
             if (IS(code, i, "::")):
                 i++
+                qualified = true
                 continue
             break
         if (IS(code, i, "::")):
             i++
+            qualified = true
             continue
         return false
     while (i < code.n && IN(code, i, TYPE_TAIL)):
@@ -611,6 +665,40 @@ static bool whole_decl(TokSpan code):
     if (IS(body, 0, "typedef")):
         return !type_only(span_slice(body, 1, body.n))
     return IS(body, 0, "friend") || IS(body, 0, "using")
+
+static bool header_ends(TokSpan statement):
+    int i = 0
+    if (IS(statement, 0, "else")):
+        i = 1
+    if (!IN(statement, i, CONTROL) && !IS(statement, i, "catch")):
+        return false
+    i++
+    if (IS(statement, i, "constexpr")):
+        i++
+    if (!IS(statement, i, "(")):
+        return false
+    return close_of(statement, i, "(", ")") == statement.n - 1
+
+static bool declarator_header(TokSpan statement):
+    TokSpan body
+    int open = -1
+    int i
+    const Tok *name
+    if (header(statement).shape != SH_FUNCTION):
+        return false
+    body = header_body(statement)
+    if (!function_header(body)):
+        return false
+    for (i = 0; i < body.n; i++):
+        if (IS(body, i, "(")):
+            open = i
+            break
+        if (IS(body, i, "<")):
+            int end = angle_close(body, i)
+            if (end > 0):
+                i = end
+    name = span_at(body, open - 1)
+    return open > 1 && name != NULL && name->kind == TOK_IDENT && !is_macro(name)
 
 static bool cpp_continues(TokSpan code, TokSpan ahead, TokSpan statement):
     int last = code.n - 1
@@ -630,7 +718,24 @@ static bool cpp_continues(TokSpan code, TokSpan ahead, TokSpan statement):
             for (i = 0; i < statement.n; i++):
                 if (statement.t[i].kind == TOK_KEYWORD || IS(statement, i, "::") || IS(statement, i, "[")):
                     return true
+    if (macro_call(code) && statement.n > code.n && !declarator_header(statement)):
+        return true
     if (IN(ahead, 0, JOINERS)):
+        return true
+    if (IS(code, last, "||")):
+        return true
+    if (IS(code, last, "&&")):
+        bool ref = IN(code, last - 1, REF_BEFORE) && declarator_header(statement)
+        if (!ref):
+            return true
+    if (ahead.n > 0 && statement.n > 0 && ahead.t[0].col > statement.t[0].col):
+        if (kind_is(ahead, 0, TOK_STRING) && (kind_is(code, last, TOK_STRING) || is_macro(span_at(code, last)))):
+            return true
+        if (kind_is(code, last, TOK_STRING) && is_macro(span_at(ahead, 0))):
+            return true
+    if (IS(ahead, 0, "[") && !IS(ahead, 1, "[")):
+        return true
+    if (IS(ahead, 0, "(") && IS(code, 0, "[") && IS(code, last, "]")):
         return true
     if (IS(ahead, 0, "::") && ahead.t[0].col > (statement.n > 0 ? statement.t[0].col : 0)):
         return true
@@ -638,10 +743,18 @@ static bool cpp_continues(TokSpan code, TokSpan ahead, TokSpan statement):
         return true
     if (IN(code, last, SPECIFIERS) && span_has(statement, "->") && function_header(header_body(statement))):
         return true
+    if (IS(code, last, ")") && ahead.n > 0 && ahead.t[0].col > (statement.n > 0 ? statement.t[0].col : 0)
+          && !IS(ahead, 0, ";") && !IS(ahead, 0, "{") && !IS(ahead, 0, "else")
+          && (header_ends(statement) || header_ends(code) || span_has(code, "("))):
+              return true
     if (IS(code, last, ")") && IN(ahead, 0, NEXT_SUFFIX)):
         return function_header(header_body(statement))
     if (IS(code, last, ")") && (IS(ahead, 0, "const") || IS(ahead, 0, "volatile")) && (ahead.n <= 2 || IN(ahead, 1, AFTER_CONST))):
         return function_header(header_body(statement))
+    if ((IS(code, last, ")") || IN(code, last, SUFFIX)) && ahead.n > 0 && is_macro(span_at(ahead, 0)) && IS(ahead, 1, "(")
+          && declarator_header(statement)
+          && (ahead.t[0].col > (statement.n > 0 ? statement.t[0].col : 0) || IS(ahead, ahead.n - 1, ":"))):
+              return true
     if (IS(code, last, ")") && IS(ahead, 0, "try") && IS(ahead, 1, ":") && ahead.n > 2 && declares(statement) && function_header(header_body(statement))):
         return true
     if (code.n == 2 && IS(code, 0, "extern") && kind_is(code, 1, TOK_STRING)):
@@ -654,12 +767,39 @@ static bool cpp_continues(TokSpan code, TokSpan ahead, TokSpan statement):
     if ((kind_is(ahead, 0, TOK_IDENT) || IS(ahead, 0, "operator") || IS(ahead, 0, "~")) && !whole_decl(statement)
           && type_only(IS(body, 0, "typedef") ? span_slice(body, 1, body.n) : statement)):
               return true
-    return body.n == 1 && code.n == 1 && kind_is(body, 0, TOK_IDENT) && kind_is(ahead, 0, TOK_IDENT) && IN(ahead, 1, DECLARATOR)
+    {
+        int lead = 0
+        TokSpan typed
+        while (lead < statement.n && is_macro(span_at(statement, lead))):
+            lead++
+        typed = span_slice(statement, lead, statement.n)
+        if (lead > 0 && (kind_is(ahead, 0, TOK_IDENT) || IS(ahead, 0, "operator"))
+                && (type_only(typed) || (typed.n == 1 && kind_is(typed, 0, TOK_IDENT) && (IS(ahead, 1, "(") || IS(ahead, 1, ";"))))):
+                    return true
+    }
+    if (body.n == 1 && code.n == 1 && kind_is(body, 0, TOK_IDENT) && kind_is(ahead, 0, TOK_IDENT)
+          && (IN(ahead, 1, DECLARATOR) || IS(ahead, 1, ";") || IS(ahead, 1, "[") || ahead.n == 1)):
+              return true
+    return false
 
 static bool cpp_finished(TokSpan code, TokSpan statement, TokSpan ahead):
     int last = code.n - 1
     if (code.n == 0):
         return false
+    if (IS(code, last, "||") || IS(code, last, ",")):
+        return false
+    if (IS(code, last, "&&")):
+        TokSpan body = header_body(statement)
+        int open = 0
+        bool named
+        while (open < body.n && !IS(body, open, "(")):
+            open++
+        named = open > 1 && function_header(body)
+        if (!named):
+            return false
+        if (ahead.n > 0 && !IS(ahead, 0, "{") && !IS(ahead, 0, ":") && !IS(ahead, 0, ";") && ahead.t[0].col > (code.n > 0 ? code.t[0].col : 0)):
+            return false
+        return true
     if (IS(code, last, ":") && !cpp_opens(code, false)):
         return true
     if (IS(code, last, "...")):
@@ -679,7 +819,7 @@ static bool cpp_finished(TokSpan code, TokSpan statement, TokSpan ahead):
                 const Tok *name = span_at(body, open - 1)
                 if (name != NULL && name->kind == TOK_IDENT && !is_macro(name) && (open > 1 || starts_upper(name)) && function_header(body)):
                     return true
-        if (IS(statement, 0, "using") || IS(statement, 0, "typedef") || span_has(statement, "->")):
+        if (!IS(code, last, "&&") && (IS(statement, 0, "using") || IS(statement, 0, "typedef") || span_has(statement, "->"))):
             return true
     if (IS(code, last - 1, "operator") && kind_is(code, last, TOK_PUNCT)):
         return true
@@ -748,6 +888,8 @@ static const char *cpp_terminator(const char *term, const LineView *line):
             Shape shape = header(head).shape
             if (shape == SH_CONTROL || shape == SH_NAMESPACE || shape == SH_LINKAGE):
                 return ""
+            if (span_has(head, "__try") || span_has(head, "__except") || span_has(head, "__finally")):
+                return ""
             if (shape == SH_FUNCTION):
                 bool call = kind_is(head, 0, TOK_IDENT) && IS(head, 1, "(") && !starts_upper(span_at(head, 0))
                 int end = call ? close_of(head, 1, "(", ")") : -1
@@ -755,6 +897,12 @@ static const char *cpp_terminator(const char *term, const LineView *line):
                     return ""
             if (head.n == 1 && is_macro(span_at(head, 0))):
                 return ""
+    if (strcmp(term, ",") == 0 && IS(ahead, 0, "}")):
+        return ""
+    if (strcmp(term, ";") == 0 && IS(code, code.n - 1, "}") && span_has(code, "{")):
+        int open = brace_open(statement)
+        if (open > 0 && header(span_slice(statement, 0, open)).shape == SH_FUNCTION):
+            return ""
     if (term[0] != '\0' || !line->open):
         return term
     if (statement.n > code.n && !cpp_continues(code, ahead, statement)):
@@ -764,6 +912,8 @@ static const char *cpp_terminator(const char *term, const LineView *line):
     if (code.n == 2 && IN(code, 0, AGGREGATE) && kind_is(code, 1, TOK_IDENT) && ahead.n > 0 && !IS(ahead, 0, "{") && !IS(ahead, 0, ":")):
         return ";"
     if (IS(ahead, 0, "[") && IS(ahead, 1, "[") && skip_attrs(code, 0) < code.n && !template_only(code) && !macro_only(code)):
+        return ";"
+    if (statement.n > code.n && IS(code, 0, "[") && !IS(code, 1, "[") && close_of(code, 0, "[", "]") == code.n - 1 && ahead.n > 0 && !cpp_continues(code, ahead, statement)):
         return ";"
     return term
 
@@ -818,6 +968,9 @@ static int statement_start(const HostView *view, int index):
                 break
             if (paren && k + 1 < index && (IN(code, open - 1, CONTROL) || (IS(code, open - 1, "constexpr") && IS(code, open - 2, "if")))):
                 break
+            if (paren && k + 1 < index && macro_call(span_slice(code, open - 1, k + 1))):
+                if (!IS(code, k + 1, "(") && !IS(code, k + 1, "[") && !IS(code, k + 1, ".") && !IS(code, k + 1, "->") && !IS(code, k + 1, "::") && !IS(code, k + 1, ",") && !IS(code, k + 1, "{")):
+                    break
             k = open - 1
             continue
         if ((IS(code, k, "else") || IS(code, k, "do")) && k + 1 < index):
@@ -859,13 +1012,25 @@ static BraceRole cpp_brace(const HostView *view, int index):
                 return IS(code, after, ";") && (IS(body, at - 1, "=") || IS(body, at - 1, "return")) ? ROLE_COLON : ROLE_KEEP
             }
         case SH_AGGREGATE:
-            return IS(code, after, ";") ? ROLE_COLON : ROLE_KEEP
+            if (!IS(code, after, ";")):
+                return ROLE_KEEP
+            if (view->directive_between != NULL && view->directive_between(view->ctx, code.t[p].end, code.t[index].start)):
+                return ROLE_KEEP
+            return ROLE_COLON
         case SH_NAMESPACE:
         case SH_LINKAGE:
+            if (view->directive_between != NULL && view->directive_between(view->ctx, code.t[p].end, code.t[index].start)):
+                return ROLE_KEEP
+            return ROLE_COLON
         case SH_CONTROL:
             return ROLE_COLON
         case SH_FUNCTION:
-            return function_role(code, after, head)
+            {
+                BraceRole role = function_role(code, after, head)
+                if (role == ROLE_COLON && view->directive_between != NULL && view->directive_between(view->ctx, code.t[p].end, code.t[index].start)):
+                    return ROLE_KEEP
+                return role
+            }
         case SH_OTHER:
         default:
             break
@@ -1009,6 +1174,14 @@ static bool cpp_line_break(const HostView *view, int index, int start):
     TokSpan head
     Shape shape
     int open
+    const Tok *here = span_at(code, index)
+    const Tok *prev = span_at(code, index - 1)
+    if (index > start && here != NULL && prev != NULL && here->line > prev->line):
+        bool attribute = IS(code, index, "[") && IS(code, index + 1, "[")
+        if (attribute || (!IS(code, index, "(") && !IS(code, index, "[") && !IS(code, index, "{") && !IS(code, index, ".") && !IS(code, index, "->") && !IS(code, index, "::") && !IS(code, index, ",") && !IS(code, index, ";") && !IS(code, index, ")") && !IS(code, index, "]"))):
+            TokSpan prior = span_slice(code, start, index)
+            if (macro_call(prior) || (prior.n == 1 && is_macro(span_at(prior, 0)))):
+                return true
     if (!IS(code, index - 1, "}") || IN(code, index, FOLLOWS_BRACE)):
         return false
     open = view->match_back(view->ctx, index - 1, "}", "{")
@@ -1035,6 +1208,8 @@ static bool cpp_keep_semi(const HostView *view, int index):
     if (IS(code, index - 1, "}")):
         int open = view->match_back(view->ctx, index - 1, "}", "{")
         if (open > 0 && macro_call(span_slice(code, statement_start(view, open), open))):
+            return true
+        if (open >= 0 && header(span_slice(code, statement_start(view, open), open)).shape == SH_AGGREGATE):
             return true
     if (next == NULL || IS(code, index + 1, "}")):
         return false
@@ -1128,6 +1303,9 @@ const Hooks CPP_HOOKS = {
     .label = cpp_label,
     .not_case = cpp_not_case,
     .keep_strings = true,
+    .bare_body = true,
+    .keep_empty = true,
+    .open_mark = "/*offside:open*/",
     .statement = move_colon,
     .flat_statement = cpp_flat_statement,
   },

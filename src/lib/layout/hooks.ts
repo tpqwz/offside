@@ -113,6 +113,8 @@ export interface HostView {
   matchBack(close: number, right: string, left: string): number;
   hasKeyword(from: number, to: number, word: string): boolean;
   hasAggregate(from: number, brace: number): boolean;
+  /** A preprocessor line sits between two source offsets. */
+  directiveBetween?(from: number, to: number): boolean;
 }
 
 export interface SpacedHooks {
@@ -147,6 +149,12 @@ export interface SpacedHooks {
   statement?(text: string): string;
   /** Keep the later lines of this statement at their own relative columns. */
   flatStatement?(text: string): boolean;
+  /** Leave an unbraced control body in its host form. */
+  bareBody?: boolean;
+  /** Keep a bare `;` statement. */
+  keepEmpty?: boolean;
+  /** Mark a statement the host left without a semicolon. */
+  openMark?: string;
 }
 
 export interface Hooks {

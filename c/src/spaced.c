@@ -163,6 +163,7 @@ static Parsed parse_stmt(Converter *cv, int i);
 static Parsed parse_label(Converter *cv, int i);
 static Parsed parse_case(Converter *cv, int i);
 static Parsed parse_control(Converter *cv, int i);
+static Parsed bare_control(Converter *cv, int i, int close);
 static Parsed parse_else(Converter *cv, int i);
 static Parsed parse_do(Converter *cv, int i);
 static Parsed parse_try(Converter *cv, int i);
@@ -2529,6 +2530,9 @@ static Parsed parse_control(Converter *cv, int i) {
     p.end = stmt.end;
     return p;
   }
+  if (cv->hooks->bare_body && !tok_is(next_tok, "{")) {
+    return bare_control(cv, i, close);
+  }
   body = parse_body(cv, close + 1);
   node = headed(cv, header, WHERE_INLINE, &body, str_empty());
   else_at = code_at(cv, body.next);
@@ -2561,12 +2565,45 @@ static Parsed parse_control(Converter *cv, int i) {
   }
 }
 
+static Parsed bare_control(Converter *cv, int i, int close) {
+  const Tok *kw = code_at(cv, i);
+  int next = close + 1;
+  Parsed p;
+  if (tok_is(code_at(cv, next), ";")) {
+    next++;
+  } else if (next < cv->ncode) {
+    next = parse_stmt(cv, next).next;
+  }
+  if (tok_is(code_at(cv, i), "if") && tok_is(code_at(cv, next), "else") && span_covering(cv, code_at(cv, next)->start) == NULL) {
+    next = parse_else(cv, next).next;
+  }
+  p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, kw == NULL ? 0 : kw->start, offset_after(cv, next))));
+  p.next = next;
+  p.end = offset_after(cv, next);
+  return p;
+}
+
 static Parsed parse_else(Converter *cv, int i) {
   const Tok *next = code_at(cv, i + 1);
   NodeVec between;
   bool split;
   Parsed p;
   memset(&between, 0, sizeof between);
+  if (cv->hooks->bare_body && !tok_is(next, "{")) {
+    const Tok *here = code_at(cv, i);
+    int end = i + 1;
+    if (tok_is(next, "if")) {
+      end = parse_control(cv, i + 1).next;
+    } else if (tok_is(next, ";")) {
+      end = i + 2;
+    } else if (next != NULL) {
+      end = parse_stmt(cv, i + 1).next;
+    }
+    p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, here == NULL ? 0 : here->start, offset_after(cv, end))));
+    p.next = end;
+    p.end = offset_after(cv, end);
+    return p;
+  }
   if (next != NULL) {
     between = pull_trivia(cv, next->start);
   }
@@ -2626,6 +2663,31 @@ static Parsed parse_else(Converter *cv, int i) {
 }
 
 static Parsed parse_do(Converter *cv, int i) {
+  if (cv->hooks->bare_body && !tok_is(code_at(cv, i + 1), "{")) {
+    const Tok *here = code_at(cv, i);
+    int next = i + 1;
+    Parsed p;
+    if (tok_is(code_at(cv, next), ";")) {
+      next++;
+    } else if (next < cv->ncode) {
+      next = parse_stmt(cv, next).next;
+    }
+    if (tok_is(code_at(cv, next), "while")) {
+      int open = find_paren(cv, next);
+      int close = open < 0 ? -1 : match_tok(cv, open, "(", ")");
+      if (close >= 0) {
+        next = close + 1;
+        if (tok_is(code_at(cv, next), ";")) {
+          next++;
+        }
+      }
+    }
+    p.node = node_text(cv->arena, str_strip_line_ht(cv->arena, src_slice(cv, here == NULL ? 0 : here->start, offset_after(cv, next))));
+    p.next = next;
+    p.end = offset_after(cv, next);
+    return p;
+  }
+  {
   BodyOut body = parse_body(cv, i + 1);
   int next = body.next;
   Str follow = str_empty();
@@ -2647,6 +2709,7 @@ static Parsed parse_do(Converter *cv, int i) {
   p.next = next;
   p.end = end;
   return p;
+  }
 }
 
 static Parsed parse_try(Converter *cv, int i) {
@@ -2708,6 +2771,9 @@ static BodyOut parse_body(Converter *cv, int i) {
     return body;
   }
   if (tok_is(code_at(cv, i), ";")) {
+    if (cv->hooks->keep_empty) {
+      nodevec_push(cv->arena, &body.nodes, node_text(cv->arena, str_lit(";")));
+    }
     body.next = i + 1;
     body.end = offset_after(cv, i + 1);
     return body;
@@ -2774,6 +2840,46 @@ static Parsed parse_open_brace(Converter *cv, int i) {
   }
 }
 
+static bool body_only_comments(NodeVec body) {
+  size_t i;
+  for (i = 0; i < body.len; i++) {
+    if (body.items[i] == NULL || body.items[i]->kind != NK_COMMENT) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void mark_open(Converter *cv, MixVec *items) {
+  const char *mark = cv->hooks->open_mark;
+  Mix *last;
+  const char *cut;
+  if (mark == NULL) {
+    return;
+  }
+  if (items->len > 0 && !items->items[items->len - 1u].sexpr) {
+    last = &items->items[items->len - 1u];
+    cut = last->text.s == NULL ? NULL : memchr(last->text.s, '/', last->text.n);
+    while (cut != NULL && (size_t)(cut - last->text.s) + 1u < last->text.n && cut[1] != '/') {
+      size_t used = (size_t)(cut - last->text.s) + 1u;
+      cut = memchr(cut + 1, '/', last->text.n - used);
+    }
+    if (cut != NULL && (size_t)(cut - last->text.s) + 1u < last->text.n && cut[1] == '/') {
+      Str head = str_rtrim_ws(str_make(last->text.s, (size_t)(cut - last->text.s)));
+      Str tail = str_make(cut, last->text.n - (size_t)(cut - last->text.s));
+      last->text = str_join(cv->arena, str_join(cv->arena, str_join(cv->arena, head, str_lit(" ")), str_lit(mark)), str_join(cv->arena, str_lit(" "), tail));
+    } else {
+      last->text = str_join(cv->arena, str_rtrim_ws(last->text), str_join(cv->arena, str_lit(" "), str_lit(mark)));
+    }
+  } else {
+    Mix item;
+    memset(&item, 0, sizeof item);
+    item.sexpr = false;
+    item.text = str_lit(mark);
+    mixvec_push(cv->arena, items, item);
+  }
+}
+
 static Parsed finish_colon(Converter *cv, int start, int brace) {
   int close = match_tok(cv, brace, "{", "}");
   Parsed p;
@@ -2788,6 +2894,9 @@ static Parsed finish_colon(Converter *cv, int start, int brace) {
   {
     Str header = rewrite(cv, cv->hooks->header, header_text(cv, start, brace));
     bool is_enum = cv->hooks->enum_body != NULL ? cv->hooks->enum_body(&cv->view, start, brace) : has_keyword(cv, start, brace, "enum");
+    if (is_enum && cv->hooks->open_mark != NULL && !tok_is(code_at(cv, close - 1), ",")) {
+      header = str_join(cv->arena, str_rtrim_ws(header), str_lit(" /*offside:comma*/"));
+    }
     NodeVec lead = lead_in(cv, brace);
     NodeVec body;
     int next = close + 1;
@@ -2814,6 +2923,14 @@ static Parsed finish_colon(Converter *cv, int start, int brace) {
       }
     } else if (aggregate && tok_is(code_at(cv, next), ";")) {
       next++;
+    }
+    if (cv->hooks->keep_empty && !is_enum && body_only_comments(body)) {
+      int semi = aggregate && tok_is(code_at(cv, close + 1), ";") ? close + 1 : close;
+      Str braces = src_slice(cv, cv->code[brace].start, cv->code[semi].end);
+      p.node = node_text(cv->arena, str_join(cv->arena, str_join(cv->arena, str_rtrim_ws(header), str_lit(" ")), braces));
+      p.next = next;
+      p.end = offset_after(cv, next);
+      return p;
     }
     where = colon_where(cv, brace, header);
     node = node_new(cv->arena, NK_COLON);
@@ -2998,6 +3115,7 @@ static Parsed parse_general(Converter *cv, int i) {
     j++;
   }
   push_text_item(cv, &items, chunk, j - 1);
+  mark_open(cv, &items);
   p.node = unwrap_nodes(cv, mix_nodes(cv, &items));
   p.next = j;
   p.end = offset_after(cv, j);
@@ -3039,7 +3157,7 @@ static Parsed parse_stmt(Converter *cv, int i) {
   }
   if (tok_is(tok, ";")) {
     const Tok *prev = code_at(cv, i - 1);
-    if (prev != NULL && has_directive_between(cv, prev->end, tok->start)) {
+    if (cv->hooks->keep_empty || (prev != NULL && has_directive_between(cv, prev->end, tok->start))) {
       p.node = node_text(cv->arena, str_lit(";"));
       p.next = i + 1;
       p.end = tok->end;
@@ -3107,7 +3225,7 @@ static Str make_indent_line(Arena *arena, size_t nspaces, Str rest) {
   return r;
 }
 
-static void reindent(Arena *arena, Str text, int indent, bool anchor_first, bool nest, StrVec *out) {
+static void reindent(Arena *arena, Str text, int indent, bool anchor_first, bool nest, bool keep_relative, StrVec *out) {
   Str cleaned;
   size_t b;
   size_t n;
@@ -3264,7 +3382,7 @@ static void reindent(Arena *arena, Str text, int indent, bool anchor_first, bool
           rt_oom();
         }
         total = (size_t)ind + step + extra;
-        if (nest && seen > 0 && base == 0 && w > 0) {
+        if (nest && seen > 0 && base == 0 && (keep_relative ? w >= (size_t)ind : w > 0)) {
           size_t floor = (size_t)ind + step;
           total = w > floor ? w : floor;
         }
@@ -3304,11 +3422,12 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
       break;
     case NK_RAW:
     case NK_COMMENT:
-      reindent(cv->arena, node->text, indent, false, false, out);
+      reindent(cv->arena, node->text, indent, false, false, false, out);
       break;
     case NK_TEXT:
       reindent(cv->arena, node->text, indent, false,
-        node->nest && !(cv->hooks->flat_statement != NULL && cv->hooks->flat_statement(node->text.s == NULL ? "" : node->text.s, node->text.n)), out);
+        node->nest && !(cv->hooks->flat_statement != NULL && cv->hooks->flat_statement(node->text.s == NULL ? "" : node->text.s, node->text.n)),
+        cv->lang == LANG_CPP, out);
       break;
     case NK_GROUP:
       render_children(cv, &node->kids, indent, out);
@@ -3323,7 +3442,7 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
       Str suffix;
       size_t k;
       memset(&pre, 0, sizeof pre);
-      reindent(cv->arena, node->text, indent, false, false, &pre);
+      reindent(cv->arena, node->text, indent, false, false, false, &pre);
       if (pre.len == 0) {
         strvec_push(cv->arena, &pre, spaces_only(cv->arena, indent));
       }
@@ -3348,7 +3467,7 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
       StrVec lead;
       memset(&lines, 0, sizeof lines);
       memset(&lead, 0, sizeof lead);
-      reindent(cv->arena, node->text, indent, true, false, &lines);
+      reindent(cv->arena, node->text, indent, true, false, false, &lines);
       if (lines.len == 0) {
         strvec_push(cv->arena, &lines, spaces_only(cv->arena, indent));
       }
@@ -3387,10 +3506,10 @@ static void render_node(Converter *cv, const Node *node, int indent, StrVec *out
         render_children(cv, &node->kids, body_at, out);
       }
       if (node->tail.n > 0) {
-        reindent(cv->arena, node->tail, indent, false, false, out);
+        reindent(cv->arena, node->tail, indent, false, false, false, out);
       }
       if (node->follow.n > 0) {
-        reindent(cv->arena, node->follow, indent, false, false, out);
+        reindent(cv->arena, node->follow, indent, false, false, false, out);
       }
       break;
     }
@@ -3446,6 +3565,10 @@ static bool view_has_keyword(void *ctx, int from, int to, const char *word) {
 
 static bool view_has_aggregate(void *ctx, int from, int brace) {
   return has_aggregate(ctx, from, brace);
+}
+
+static bool view_directive_between(void *ctx, size_t from, size_t to) {
+  return has_directive_between(ctx, from, to);
 }
 
 bool spaced_base_label(TokSpan code, int index) {
@@ -3573,6 +3696,7 @@ static void converter_init(Converter *cv, Arena *arena, LangId lang, const LexOu
   cv->view.match_back = view_match_back;
   cv->view.has_keyword = view_has_keyword;
   cv->view.has_aggregate = view_has_aggregate;
+  cv->view.directive_between = view_directive_between;
 }
 
 static Str converter_run(Converter *cv) {
