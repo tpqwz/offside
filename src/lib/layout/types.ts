@@ -1,6 +1,6 @@
 import type { Hooks } from "./hooks.ts";
 
-export type LangId = "c" | "java" | "javascript" | "pascal" | "zig" | "kotlin" | "cpp" | "objc";
+export type LangId = "c" | "java" | "javascript" | "pascal" | "zig" | "kotlin" | "cpp" | "objc" | "rust";
 
 export type TokenKind =
   | "ident"

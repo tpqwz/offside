@@ -7,3 +7,4 @@
 *.spas linguist-language=Pascal
 *.szig linguist-language=Zig
 *.skt linguist-language=Kotlin
+*.srs linguist-language=Rust

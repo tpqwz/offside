@@ -29,6 +29,8 @@ const KNOWN = [
   "counter.m",
   "counter.mm",
   "counter.mm.sm",
+  "point.srs",
+  "point.rs",
 ];
 
 describe("file names", () => {
@@ -67,6 +69,11 @@ describe("file names", () => {
     assert.equal(outputName("counter.m", "objc", false, ""), "counter.sm");
     assert.equal(outputName("counter.mm.sm", "objc", true, ""), "counter.mm");
     assert.equal(outputName("counter.mm", "objc", false, ""), "counter.mm.sm");
+  });
+
+  it("pairs spaced Rust with host Rust", () => {
+    assert.equal(outputName("point.srs", "rust", true, ""), "point.rs");
+    assert.equal(outputName("point.rs", "rust", false, ""), "point.srs");
   });
 
   it("pairs the other five dialects", () => {
