@@ -1,6 +1,6 @@
 # offside
 
-Version 0.3.0.
+Version 0.4.0.
 
 offside is a spaced dialect of C and Pascal. A colon and an indent stand where the host language wants braces or `begin`/`end`. The same tool reads host source into that dialect and writes the dialect back out. The host compiler is the test that it worked.
 
@@ -8,9 +8,9 @@ Semicolons stay. `offside` is the command.
 
 ## Before 1.0
 
-0.3.0 is not a frozen dialect. A new body of real source can still move a placement. What is below is what this version has compiled, not a promise about the next unit.
+0.4.0 is not a frozen dialect. A new body of real source can still move a placement. What is below is what this version has compiled, not a promise about the next unit.
 
-## What 0.3.0 has compiled
+## What 0.4.0 has compiled
 
 Pascal, with Free Pascal 3.2.2:
 
