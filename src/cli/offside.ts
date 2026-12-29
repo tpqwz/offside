@@ -9,7 +9,7 @@ import { layoutSource } from "../lib/layout/layout.ts";
 import { toSpaced } from "../lib/layout/spaced.ts";
 import type { LangId, LayoutNote, LayoutResult } from "../lib/layout/types.ts";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 
 const HELP = `offside ${VERSION}
 

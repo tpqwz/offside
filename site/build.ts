@@ -24,7 +24,7 @@ if (!built.success) {
   process.exit(1);
 }
 
-const html = readFileSync("site/index.html", "utf8").replaceAll("0.3.0", version);
+const html = readFileSync("site/index.html", "utf8").replaceAll("0.4.0", version);
 writeFileSync("site/dist/index.html", html);
 writeFileSync("site/dist/site.css", readFileSync("site/site.css"));
 console.log(`site/dist ready (${version})`);
